@@ -146,6 +146,9 @@ function isHubQuotaUsableRow(row) {
   return row.status !== 'disabled'
     && row.status !== 'notConfigured'
     && ((Array.isArray(row.windows) && row.windows.length > 0)
+      || (normalizeEnumId(row.provider) === 'claude'
+        && normalizeEnumId(row.source) === 'local'
+        && normalizeEnumId(row.sourceDetail) === 'reset')
       || (row.balanceUsd !== null && row.balanceUsd !== undefined)
       || (row.balance !== null && row.balance !== undefined));
 }
@@ -153,12 +156,13 @@ function isHubQuotaUsableRow(row) {
 function projectClaudeLocalResetWindows(provider, nowMs) {
   if (normalizeEnumId(provider?.provider) !== 'claude'
     || normalizeEnumId(provider?.source) !== 'local'
-    || provider?.status !== 'ok') {
+    || provider?.status === 'disabled'
+    || provider?.status === 'notConfigured') {
     return provider;
   }
   const windows = Array.isArray(provider.windows) ? provider.windows : [];
   const activeWindows = [];
-  const resetKinds = [];
+  const resetKinds = Array.isArray(provider.localResetKinds) ? [...provider.localResetKinds] : [];
   for (const window of windows) {
     if (isClaudeLocalWindowReset(window?.resetsAt, nowMs)) {
       const kind = normalizeEnumId(window?.kind);
@@ -170,6 +174,12 @@ function projectClaudeLocalResetWindows(provider, nowMs) {
   const allReset = activeWindows.length === 0
     && (resetKinds.length > 0 || normalizeEnumId(provider.sourceDetail) === 'reset');
   if (resetKinds.length === 0 && !allReset) return provider;
+  if (activeWindows.length === windows.length
+    && Array.isArray(provider.localResetKinds)
+    && provider.localResetKinds.length === resetKinds.length
+    && provider.localAllReset === allReset) {
+    return provider;
+  }
   return {
     ...provider,
     windows: activeWindows,

@@ -2,6 +2,7 @@
 'use strict';
 
 const fs = require('node:fs');
+const os = require('node:os');
 const path = require('node:path');
 const { hashKey } = require('../../hashKey');
 const { listRunningWslDistros } = require('../../wslUsage');
@@ -47,20 +48,20 @@ function decodeLocalQuota(input, now) {
     const used = item.used_percentage;
     if (typeof used !== 'number' || !Number.isFinite(used) || used < 0 || used > 100) continue;
     const reset = epochSeconds(item.resets_at);
-    if (item.resets_at !== null && reset === null) continue;
+    if (item.resets_at !== null && (reset === null || reset * 1000 <= observedMs)) continue;
     if (reset !== null && reset * 1000 <= now) {
       resetWindowNames.push(name);
-      continue;
     }
     windows[name] = { usedPercent: used, resetsAt: reset === null ? null : new Date(reset * 1000).toISOString() };
   }
-  if (Object.keys(windows).length) {
-    return { updatedAt: new Date(observedMs).toISOString(), windows, allReset: false, resetWindowNames };
-  }
-  if (resetWindowNames.length) {
-    return { updatedAt: new Date(observedMs).toISOString(), windows: {}, allReset: true, resetWindowNames };
-  }
-  return null;
+  const windowCount = Object.keys(windows).length;
+  if (!windowCount) return null;
+  return {
+    updatedAt: new Date(observedMs).toISOString(),
+    windows,
+    allReset: resetWindowNames.length === windowCount,
+    resetWindowNames
+  };
 }
 
 /**
@@ -139,7 +140,7 @@ function wslLocalQuotaPaths(deps = {}) {
  */
 async function readWslLocalQuota(deps = {}, now = Date.now()) {
   const { distrosRunning, paths } = wslLocalQuotaPaths(deps);
-  if (!distrosRunning) return /** @type {const} */ ({ status: 'unavailable' });
+  if (!distrosRunning) return /** @type {const} */ ({ status: 'unavailable', reason: 'wsl-not-running' });
   const lstat = deps.lstat || fs.promises.lstat;
   const open = deps.open || fs.promises.open;
   /** @type {ReturnType<typeof decodeLocalQuota>} */
@@ -195,6 +196,26 @@ async function readWslLocalQuota(deps = {}, now = Date.now()) {
 }
 
 /**
+ * Legacy per-device identity used before Mac and Windows local caches were
+ * unified under SHARED_LOCAL_QUOTA_ACCOUNT_KEY.
+ * @param {{deviceId?: string}} options
+ */
+function localQuotaLegacyAccountKey(options) {
+  return hashKey('claude-local-quota', options?.deviceId || os.hostname());
+}
+
+/**
+ * Emit the legacy per-device key as an adoption alias when using the shared
+ * default key so existing Mac SQLite history flows seamlessly into the shared stream.
+ * @param {{claudeLocalQuotaAccountKey?: string, deviceId?: string}} options
+ */
+function localQuotaAccountKeyAliases(options) {
+  if (normalizeClaudeLocalQuotaAccountKey(options?.claudeLocalQuotaAccountKey)) return [];
+  const legacy = localQuotaLegacyAccountKey(options);
+  return legacy && legacy !== SHARED_LOCAL_QUOTA_ACCOUNT_KEY ? [legacy] : [];
+}
+
+/**
  * Never infer an account from the cache. Its producer does not attest to one.
  * By default, Mac and Windows local caches share a single history identity so
  * both devices merge into one card and one trend stream.
@@ -235,6 +256,8 @@ module.exports = {
   fenceClaudeTransport,
   isClaudeNetworkUrl,
   localQuotaAccountKey,
+  localQuotaAccountKeyAliases,
+  localQuotaLegacyAccountKey,
   normalizeClaudeLocalQuotaAccountKey,
   readLocalQuota,
   readWslLocalQuota,

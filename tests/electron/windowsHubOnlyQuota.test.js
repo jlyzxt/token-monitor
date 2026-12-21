@@ -959,3 +959,83 @@ test('claudeLocalQuotaEnabled and claudeHubQuotaEnabled stay mutually exclusive 
   assert.match(mainSrc, /claudeLocalQuotaEnabled: patch\.claudeHubQuotaEnabled === true/);
   assert.match(mainSrc, /claudeHubQuotaEnabled: patch\.claudeLocalQuotaEnabled === true/);
 });
+
+test('Hub-only mode renders all-reset Claude local rows as Reset instead of noData', () => {
+  const resetEmptyRow = claudeRow({
+    source: 'local',
+    sourceDetail: 'reset',
+    status: 'ok',
+    updatedAt: new Date(BASE_MS - 30 * 60_000).toISOString(),
+    windows: []
+  });
+  const viewEmpty = projectLimitStatsForDisplay(
+    makeStats([makeDevice(MAC_ID, [resetEmptyRow])]),
+    winHubOptions({ nowMs: BASE_MS })
+  );
+  const claudeEmpty = viewEmpty.limits.providers.find((p) => p.provider === 'claude');
+  assert.equal(claudeEmpty.hubQuotaState, 'ok');
+  assert.equal(claudeEmpty.localAllReset, true);
+
+  const pastResetIso = new Date(BASE_MS - 60_000).toISOString();
+  const resetWindowsRow = claudeRow({
+    source: 'local',
+    sourceDetail: 'reset',
+    status: 'ok',
+    updatedAt: new Date(BASE_MS - 30 * 60_000).toISOString(),
+    windows: [
+      { kind: 'session', windowMinutes: 300, usedPercent: 80, resetsAt: pastResetIso },
+      { kind: 'weekly', windowMinutes: 10_080, usedPercent: 55, resetsAt: pastResetIso }
+    ]
+  });
+  const viewWindows = projectLimitStatsForDisplay(
+    makeStats([makeDevice(MAC_ID, [resetWindowsRow])]),
+    winHubOptions({ nowMs: BASE_MS })
+  );
+  const claudeWindows = viewWindows.limits.providers.find((p) => p.provider === 'claude');
+  assert.equal(claudeWindows.hubQuotaState, 'ok');
+  assert.equal(claudeWindows.localAllReset, true);
+  assert.deepEqual(claudeWindows.windows, []);
+  assert.deepEqual(claudeWindows.localResetKinds, ['session', 'weekly']);
+});
+
+test('idle reset timer refreshes non-Hub-only Claude local rows when a window crosses resetsAt', () => {
+  let now = BASE_MS;
+  const fiveHourResetIso = new Date(now + 60_000).toISOString();
+  const sevenDayResetIso = new Date(now + 24 * 60 * 60_000).toISOString();
+  const h = createMainHubQuotaHarness({
+    nowFn: () => now,
+    settings: {
+      hubMode: 'local',
+      claudeLocalQuotaEnabled: true,
+      claudeHubQuotaEnabled: false,
+      antigravityHubQuotaEnabled: false
+    },
+    historyStore: { record() {} },
+    fetchFromHub: async () => { throw new Error('should not fetch'); }
+  });
+  const localRow = claudeRow({
+    source: 'local',
+    status: 'ok',
+    updatedAt: new Date(now - 5 * 60_000).toISOString(),
+    windows: [
+      { kind: 'session', windowMinutes: 300, usedPercent: 40, resetsAt: fiveHourResetIso },
+      { kind: 'weekly', windowMinutes: 10_080, usedPercent: 25, resetsAt: sevenDayResetIso }
+    ]
+  });
+  const stats = makeStats([makeDevice(MAC_ID, [localRow])], now);
+  h.ctx.setLatestHubStatsCache(stats, 'local', 1, 'local|none');
+  h.ctx.sendPush({ event: 'stats', data: { stats, reason: 'ingest' } }, { skipExport: true });
+  assert.equal(h.presentationRefreshes.length, 0);
+
+  // Advance past five_hour resetsAt without any incoming stats push.
+  now += 2 * 60_000;
+  assert.equal(h.ctx.checkHubQuotaExpiry(), true);
+  assert.equal(h.presentationRefreshes.length, 1);
+  const refreshed = h.presentationRefreshes.at(-1).limits.providers.find((row) => row.provider === 'claude');
+  assert.deepEqual(refreshed.windows.map((w) => w.kind), ['weekly']);
+  assert.deepEqual(refreshed.localResetKinds, ['session']);
+
+  // Second tick with no further transition does not redundantly refresh.
+  assert.equal(h.ctx.checkHubQuotaExpiry(), false);
+  assert.equal(h.presentationRefreshes.length, 1);
+});

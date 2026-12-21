@@ -15,7 +15,7 @@ const { aggregateLimits, normalizeLimitProvider } = require('../../limits/core')
 const { abortError, runWithProbeDeadline } = require('../../probeDeadline');
 const { claudeWebAccountMetadata, normalizeClaudeManagedAccounts } = require('./webAccounts');
 const { hashKey } = require('../../hashKey');
-const { localQuotaAccountKey, readLocalQuota, readWslLocalQuota } = require('./localQuota');
+const { localQuotaAccountKey, localQuotaAccountKeyAliases, readLocalQuota, readWslLocalQuota } = require('./localQuota');
 const { listRunningWslDistros } = require('../../wslUsage');
 const { CLAUDE_PROBE_ARGS, prepareClaudeProbeDir } = require('./probe');
 const {
@@ -582,10 +582,14 @@ function mapClaudeUsageToProvider(usage, meta = {}) {
   return normalizeLimitProvider({
     provider: 'claude',
     accountKey: meta.accountKey || '',
+    ...(Array.isArray(meta.accountKeyAliases) && meta.accountKeyAliases.length > 0
+      ? { accountKeyAliases: meta.accountKeyAliases }
+      : {}),
     accountLabel: meta.accountLabel || '',
     accountName: meta.accountName || '',
     accountEmail: meta.accountEmail || '',
     source: meta.source || 'oauth',
+    ...(meta.sourceDetail ? { sourceDetail: meta.sourceDetail } : {}),
     status: 'ok',
     updatedAt: meta.updatedAt,
     windows,
@@ -1505,7 +1509,13 @@ async function fetchClaudeAccountsLimits(options = {}, deps = {}) {
 }
 
 async function fetchClaudeLocalQuota(options, deps) {
-  const metadata = { source: 'local', accountKey: localQuotaAccountKey(options) };
+  const accountKey = localQuotaAccountKey(options);
+  const accountKeyAliases = localQuotaAccountKeyAliases(options);
+  const metadata = {
+    source: 'local',
+    accountKey,
+    ...(accountKeyAliases.length > 0 ? { accountKeyAliases } : {})
+  };
   const platform = deps.platform || process.platform;
   if (platform !== 'darwin' && platform !== 'win32') {
     return normalizeLimitProvider({ provider: 'claude', ...metadata, status: 'unavailable' });
@@ -1516,20 +1526,26 @@ async function fetchClaudeLocalQuota(options, deps) {
     ? await readLocalQuota(deps.homeDir || os.homedir(), nowMs)
     : await readWslLocalQuota(deps, nowMs);
   if (deps.signal?.aborted) throw abortError(deps.signal);
+  if (platform === 'win32' && result.status === 'unavailable' && result.reason === 'wsl-not-running') {
+    const previous = options.previousLimits?.providers?.find((row) => (
+      row?.provider === 'claude'
+      && row?.source === 'local'
+      && row?.accountKey === accountKey
+      && ((Array.isArray(row.windows) && row.windows.length > 0) || row.sourceDetail === 'reset')
+    ));
+    if (previous) {
+      return normalizeLimitProvider({ ...previous, ...metadata, status: 'ok' });
+    }
+    return normalizeLimitProvider({ provider: 'claude', ...metadata, status: 'notConfigured' });
+  }
   if (result.status !== 'ok' || !result.reading) {
     return normalizeLimitProvider({ provider: 'claude', ...metadata, status: result.status });
   }
-  if (result.reading.allReset === true) {
-    return normalizeLimitProvider({
-      provider: 'claude',
-      ...metadata,
-      sourceDetail: 'reset',
-      status: 'ok',
-      updatedAt: result.reading.updatedAt,
-      windows: []
-    });
-  }
-  return mapClaudeUsageToProvider(result.reading.windows, { ...metadata, updatedAt: result.reading.updatedAt });
+  return mapClaudeUsageToProvider(result.reading.windows, {
+    ...metadata,
+    ...(result.reading.allReset === true ? { sourceDetail: 'reset' } : {}),
+    updatedAt: result.reading.updatedAt
+  });
 }
 
 async function fetchClaudeLimits(options = {}, deps = {}) {

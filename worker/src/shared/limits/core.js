@@ -648,6 +648,13 @@ function carryProviderBalance(winner, loser) {
   return { ...winner, balance: loser.balance, windows };
 }
 
+function isUsableClaudeLocalReading(row) {
+  return row?.provider === 'claude'
+    && row?.source === 'local'
+    && (row.status === 'ok' || row.status === 'unavailable')
+    && (hasQuotaReading(row) || row.sourceDetail === 'reset');
+}
+
 function pickBetterProvider(current, candidate, multiAccount = false) {
   if (!current) return candidate;
   const winner = betterProvider(current, candidate);
@@ -655,12 +662,25 @@ function pickBetterProvider(current, candidate, multiAccount = false) {
   // In multi-account mode a balance and its credits window belong only to
   // their exact account, in both aggregation passes.
   if (multiAccount && winner.accountKey !== loser.accountKey) return winner;
-  const balanced = carryProviderBalance(winner, loser);
-  return providerPolicies[winner.provider]?.carryObservation?.(balanced, loser, normalizeAccountKeyAliases) || balanced;
+  let merged = carryProviderBalance(winner, loser);
+  if (merged.provider === 'claude' && merged.source === 'local'
+    && merged.accountKey && merged.accountKey === loser.accountKey) {
+    const accountKeyAliases = normalizeAccountKeyAliases([
+      ...(merged.accountKeyAliases || []),
+      ...(loser.accountKeyAliases || [])
+    ], merged.accountKey);
+    if (accountKeyAliases.length > 0) merged = { ...merged, accountKeyAliases };
+  }
+  return providerPolicies[merged.provider]?.carryObservation?.(merged, loser, normalizeAccountKeyAliases) || merged;
 }
 
 function betterProvider(current, candidate) {
   if (current.stale !== candidate.stale) return current.stale ? candidate : current;
+  if (isUsableClaudeLocalReading(current) && isUsableClaudeLocalReading(candidate)
+    && current.accountKey && current.accountKey === candidate.accountKey) {
+    const timeDiff = timestampMs(candidate.updatedAt) - timestampMs(current.updatedAt);
+    if (timeDiff !== 0) return timeDiff > 0 ? candidate : current;
+  }
   const rankDiff = statusRank(candidate.status) - statusRank(current.status);
   if (rankDiff !== 0) return rankDiff > 0 ? candidate : current;
   const windowRankDiff = providerWindowRank(candidate) - providerWindowRank(current);

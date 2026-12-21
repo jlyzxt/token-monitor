@@ -5495,18 +5495,35 @@ function refreshLimitStatsPresentation({ dockSynced = false } = {}) {
 let hubQuotaExpiryTimer = null;
 let lastHubQuotaExpiryKey = '';
 function hubQuotaExpiryKey(stats) {
-  const rows = (stats?.limits?.providers || []).filter((row) => row?.hubQuotaOnly === true);
-  return JSON.stringify(rows.map((row) => [row.provider, row.hubQuotaState, row.stale, row.sourceDeviceId, row.updatedAt]));
+  const rows = (stats?.limits?.providers || []).filter((row) => (
+    row?.hubQuotaOnly === true || (row?.provider === 'claude' && row?.source === 'local')
+  ));
+  return JSON.stringify(rows.map((row) => [
+    row.provider,
+    row.source || '',
+    row.hubQuotaOnly === true,
+    row.hubQuotaState || '',
+    row.stale,
+    row.sourceDeviceId,
+    row.updatedAt,
+    row.localAllReset === true,
+    row.localResetKinds || []
+  ]));
 }
 function noteHubQuotaExpiryState(visibleStats) {
-  if (!(claudeHubQuotaOnly() || antigravityHubQuotaOnly())) {
+  const tracksLocalClaude = settings?.claudeLocalQuotaEnabled === true
+    || Boolean(visibleStats?.limits?.providers?.some((row) => row?.provider === 'claude' && row?.source === 'local'));
+  if (!(claudeHubQuotaOnly() || antigravityHubQuotaOnly() || tracksLocalClaude)) {
     lastHubQuotaExpiryKey = '';
     return;
   }
   lastHubQuotaExpiryKey = hubQuotaExpiryKey(visibleStats);
 }
 function checkHubQuotaExpiry() {
-  if (!latestStats || !(claudeHubQuotaOnly() || antigravityHubQuotaOnly())) {
+  const tracksLocalClaude = settings?.claudeLocalQuotaEnabled === true
+    || Boolean(latestStats?.limits?.providers?.some((row) => row?.provider === 'claude' && row?.source === 'local'))
+    || Boolean(latestStats?.devices?.some((device) => device?.limits?.providers?.some((row) => row?.provider === 'claude' && row?.source === 'local')));
+  if (!latestStats || !(claudeHubQuotaOnly() || antigravityHubQuotaOnly() || tracksLocalClaude)) {
     lastHubQuotaExpiryKey = '';
     return false;
   }
