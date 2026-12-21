@@ -5507,7 +5507,8 @@ function hubQuotaExpiryKey(stats) {
     row.sourceDeviceId,
     row.updatedAt,
     row.localAllReset === true,
-    row.localResetKinds || []
+    row.localResetKinds || [],
+    (row.windows || []).map((window) => window.kind)
   ]));
 }
 function noteHubQuotaExpiryState(visibleStats) {

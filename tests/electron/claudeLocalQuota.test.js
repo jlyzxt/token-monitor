@@ -351,6 +351,77 @@ test('Windows WSL local quota picks newest running cache, rejects unsafe files, 
     wslQuotaPaths: undefined
   }))[0];
   assert.equal(coldWin.status, 'notConfigured');
+
+  // Multi-distro WSL: Debian stops while Ubuntu (without cache) stays running -> keeps 33% as ok.
+  let runningDistros = ['Debian', 'Ubuntu'];
+  const multiRuntime = createLimitsRuntime(
+    { ...opt, deviceId: 'win-multi-distro' },
+    {
+      ...winDeps,
+      autoStart: false,
+      exec: () => Buffer.from(runningDistros.length ? runningDistros.join('\n') + '\n' : ''),
+      wslQuotaPaths: undefined,
+      lstat: (target) => {
+        if (target.includes('Debian\\home\\sen')) return fs.promises.lstat(newerFile);
+        return Promise.reject(Object.assign(new Error('ENOENT'), { code: 'ENOENT' }));
+      },
+      open: (target, flags) => fs.promises.open(target.includes('Debian\\home\\sen') ? newerFile : missingFile, flags),
+      readdirSync: (dirPath) => (dirPath.includes('Debian') ? ['sen'] : ['ubuntu'])
+    }
+  );
+  t.after(() => multiRuntime.stop());
+  await multiRuntime.refresh({ provider: 'claude' }, 'manual');
+  assert.equal(multiRuntime.getSnapshot().providers[0].status, 'ok');
+  assert.equal(multiRuntime.getSnapshot().providers[0].windows.find(w => w.kind === 'weekly').usedPercent, 33);
+
+  runningDistros = ['Ubuntu'];
+  await multiRuntime.refresh({ provider: 'claude' }, 'manual');
+  assert.equal(multiRuntime.getSnapshot().providers[0].status, 'ok');
+  assert.equal(multiRuntime.getSnapshot().providers[0].windows.find(w => w.kind === 'weekly').usedPercent, 33);
+
+  runningDistros = [];
+  await multiRuntime.refresh({ provider: 'claude' }, 'manual');
+  assert.equal(multiRuntime.getSnapshot().providers[0].status, 'ok');
+  assert.equal(multiRuntime.getSnapshot().providers[0].windows.find(w => w.kind === 'weekly').usedPercent, 33);
+
+  // Multi-distro WSL where BOTH distros have caches: stopping newer Debian must not regress to older Ubuntu (17%).
+  const ubuntuOlderFile = path.join(dir, 'ubuntu-older.json');
+  fs.writeFileSync(ubuntuOlderFile, JSON.stringify(cache(base - 30 * 60_000, 17)));
+  let bothDistros = ['Debian', 'Ubuntu'];
+  const dualCacheRuntime = createLimitsRuntime(
+    { ...opt, deviceId: 'win-dual-cache' },
+    {
+      ...winDeps,
+      autoStart: false,
+      exec: () => Buffer.from(bothDistros.length ? bothDistros.join('\n') + '\n' : ''),
+      wslQuotaPaths: undefined,
+      lstat: (target) => {
+        if (target.includes('Debian\\home\\sen')) return fs.promises.lstat(newerFile);
+        if (target.includes('Ubuntu\\home\\ubuntu')) return fs.promises.lstat(ubuntuOlderFile);
+        return Promise.reject(Object.assign(new Error('ENOENT'), { code: 'ENOENT' }));
+      },
+      open: (target, flags) => fs.promises.open(
+        target.includes('Debian\\home\\sen') ? newerFile
+          : target.includes('Ubuntu\\home\\ubuntu') ? ubuntuOlderFile : missingFile,
+        flags
+      ),
+      readdirSync: (dirPath) => (dirPath.includes('Debian') ? ['sen'] : ['ubuntu'])
+    }
+  );
+  t.after(() => dualCacheRuntime.stop());
+  await dualCacheRuntime.refresh({ provider: 'claude' }, 'manual');
+  assert.equal(dualCacheRuntime.getSnapshot().providers[0].windows.find(w => w.kind === 'weekly').usedPercent, 33);
+
+  bothDistros = ['Ubuntu'];
+  await dualCacheRuntime.refresh({ provider: 'claude' }, 'manual');
+  assert.equal(dualCacheRuntime.getSnapshot().providers[0].status, 'ok');
+  assert.equal(dualCacheRuntime.getSnapshot().providers[0].windows.find(w => w.kind === 'weekly').usedPercent, 33);
+  assert.equal(dualCacheRuntime.getSnapshot().providers[0].updatedAt, new Date(base - 2 * 60_000).toISOString());
+
+  bothDistros = [];
+  await dualCacheRuntime.refresh({ provider: 'claude' }, 'manual');
+  assert.equal(dualCacheRuntime.getSnapshot().providers[0].status, 'ok');
+  assert.equal(dualCacheRuntime.getSnapshot().providers[0].windows.find(w => w.kind === 'weekly').usedPercent, 33);
 });
 
 test('bidirectional Hub sync merges Mac and Windows local caches, keeps newer offline reading, and merges SQLite history', async t => {
@@ -408,6 +479,60 @@ test('bidirectional Hub sync merges Mac and Windows local caches, keeps newer of
   assert.equal(winUnavailableWins.providers[0].sourceDeviceId, 'win');
   assert.equal(winUnavailableWins.providers[0].windows[0].usedPercent, 35);
   assert.ok(winUnavailableWins.providers[0].accountKeyAliases.includes(legacyMacKey));
+
+  // 2c. All 6 permutations of A (Mac ok 10:00 20%), B (Win unavailable 10:30 35%), C (Peer unavailable 10:40 empty)
+  // must consistently select B (35%) and preserve Mac's legacy alias.
+  const devA = { deviceId: 'mac', stale: false, limits: { providers: [{ ...macRow(t1000, 20), accountKeyAliases: localQuotaAccountKeyAliases({ deviceId: 'mac' }) }] } };
+  const devB = { deviceId: 'win', stale: false, limits: { providers: [{ ...winRow(t1030, 35), status: 'unavailable', accountKeyAliases: localQuotaAccountKeyAliases({ deviceId: 'win' }) }] } };
+  const devC = { deviceId: 'peer', stale: false, limits: { providers: [{ provider: 'claude', source: 'local', accountKey: SHARED_LOCAL_QUOTA_ACCOUNT_KEY, status: 'unavailable', updatedAt: '2026-12-21T10:40:00.000Z', windows: [] }] } };
+  for (const order of [
+    [devA, devB, devC],
+    [devA, devC, devB],
+    [devB, devA, devC],
+    [devB, devC, devA],
+    [devC, devA, devB],
+    [devC, devB, devA]
+  ]) {
+    const result = aggregateLimits(order, 600_000, now);
+    assert.equal(result.providers.length, 1);
+    assert.equal(result.providers[0].sourceDeviceId, 'win', order.map(d => d.deviceId).join('->'));
+    assert.equal(result.providers[0].windows[0].usedPercent, 35, order.map(d => d.deviceId).join('->'));
+    assert.ok(result.providers[0].accountKeyAliases.includes(legacyMacKey), order.map(d => d.deviceId).join('->'));
+  }
+
+  // 2d. Mixed local + OAuth under the same accountKey must produce identical results across all 6 permutations.
+  const mixedNow = Date.parse('2026-12-21T10:36:00.000Z');
+  const devOauth = { deviceId: 'oauth-box', stale: false, limits: { providers: [mapClaudeUsageToProvider({ seven_day: { utilization: 17, resets_at: resetIso } }, { source: 'oauth', accountKey: SHARED_LOCAL_QUOTA_ACCOUNT_KEY, updatedAt: '2026-12-21T10:28:00.000Z' })] } };
+  for (const order of [
+    [devA, devB, devOauth],
+    [devA, devOauth, devB],
+    [devB, devA, devOauth],
+    [devB, devOauth, devA],
+    [devOauth, devA, devB],
+    [devOauth, devB, devA]
+  ]) {
+    const result = aggregateLimits(order, 600_000, mixedNow);
+    assert.equal(result.providers.length, 1);
+    assert.equal(result.providers[0].sourceDeviceId, 'oauth-box', order.map(d => d.deviceId).join('->'));
+    assert.equal(result.providers[0].windows[0].usedPercent, 17, order.map(d => d.deviceId).join('->'));
+    assert.ok(result.providers[0].accountKeyAliases.includes(legacyMacKey), order.map(d => d.deviceId).join('->'));
+  }
+
+  const devBOk = { deviceId: 'win', stale: false, limits: { providers: [{ ...winRow(t1030, 35), status: 'ok', accountKeyAliases: localQuotaAccountKeyAliases({ deviceId: 'win' }) }] } };
+  for (const order of [
+    [devA, devBOk, devOauth],
+    [devA, devOauth, devBOk],
+    [devBOk, devA, devOauth],
+    [devBOk, devOauth, devA],
+    [devOauth, devA, devBOk],
+    [devOauth, devBOk, devA]
+  ]) {
+    const result = aggregateLimits(order, 600_000, mixedNow);
+    assert.equal(result.providers.length, 1);
+    assert.equal(result.providers[0].sourceDeviceId, 'win', order.map(d => d.deviceId).join('->'));
+    assert.equal(result.providers[0].windows[0].usedPercent, 35, order.map(d => d.deviceId).join('->'));
+    assert.ok(result.providers[0].accountKeyAliases.includes(legacyMacKey), order.map(d => d.deviceId).join('->'));
+  }
 
   // 3. Mac manually refreshes CCGuard at 11:00 (48%) -> supersedes Windows 10:30.
   now = Date.parse('2026-12-21T11:01:00.000Z');

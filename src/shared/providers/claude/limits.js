@@ -1526,13 +1526,16 @@ async function fetchClaudeLocalQuota(options, deps) {
     ? await readLocalQuota(deps.homeDir || os.homedir(), nowMs)
     : await readWslLocalQuota(deps, nowMs);
   if (deps.signal?.aborted) throw abortError(deps.signal);
-  if (platform === 'win32' && result.status === 'unavailable' && result.reason === 'wsl-not-running') {
-    const previous = options.previousLimits?.providers?.find((row) => (
+  const previous = platform === 'win32'
+    ? options.previousLimits?.providers?.find((row) => (
       row?.provider === 'claude'
       && row?.source === 'local'
       && row?.accountKey === accountKey
       && ((Array.isArray(row.windows) && row.windows.length > 0) || row.sourceDetail === 'reset')
-    ));
+    ))
+    : null;
+  if (platform === 'win32'
+    && ((result.status === 'unavailable' && result.reason === 'wsl-not-running') || result.status === 'notConfigured')) {
     if (previous) {
       return normalizeLimitProvider({ ...previous, ...metadata, status: 'ok' });
     }
@@ -1540,6 +1543,13 @@ async function fetchClaudeLocalQuota(options, deps) {
   }
   if (result.status !== 'ok' || !result.reading) {
     return normalizeLimitProvider({ provider: 'claude', ...metadata, status: result.status });
+  }
+  if (previous) {
+    const previousObservedMs = Date.parse(previous.updatedAt || '');
+    const currentObservedMs = Date.parse(result.reading.updatedAt || '');
+    if (Number.isFinite(previousObservedMs) && Number.isFinite(currentObservedMs) && previousObservedMs > currentObservedMs) {
+      return normalizeLimitProvider({ ...previous, ...metadata, status: 'ok' });
+    }
   }
   return mapClaudeUsageToProvider(result.reading.windows, {
     ...metadata,

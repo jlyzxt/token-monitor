@@ -655,6 +655,41 @@ function isUsableClaudeLocalReading(row) {
     && (hasQuotaReading(row) || row.sourceDetail === 'reset');
 }
 
+function isKeyedClaudeLocalRow(row) {
+  return row?.provider === 'claude' && row?.source === 'local' && Boolean(row.accountKey);
+}
+
+function mergeClaudeAccountKeyAliases(winner, loser) {
+  if (winner.provider !== 'claude' || !winner.accountKey || winner.accountKey !== loser.accountKey) {
+    return winner;
+  }
+  const accountKeyAliases = normalizeAccountKeyAliases([
+    ...(winner.accountKeyAliases || []),
+    ...(loser.accountKeyAliases || [])
+  ], winner.accountKey);
+  return accountKeyAliases.length > 0 ? { ...winner, accountKeyAliases } : winner;
+}
+
+function betterClaudeLocalProvider(current, candidate) {
+  if (current.stale !== candidate.stale) return current.stale ? candidate : current;
+  const usableDiff = Number(isUsableClaudeLocalReading(candidate)) - Number(isUsableClaudeLocalReading(current));
+  if (usableDiff !== 0) return usableDiff > 0 ? candidate : current;
+  const timeDiff = timestampMs(candidate.updatedAt) - timestampMs(current.updatedAt);
+  if (timeDiff !== 0) return timeDiff > 0 ? candidate : current;
+  const rankDiff = statusRank(candidate.status) - statusRank(current.status);
+  if (rankDiff !== 0) return rankDiff > 0 ? candidate : current;
+  const windowRankDiff = providerWindowRank(candidate) - providerWindowRank(current);
+  if (windowRankDiff !== 0) return windowRankDiff > 0 ? candidate : current;
+  return candidate;
+}
+
+function pickBetterClaudeLocalProvider(current, candidate) {
+  if (!current) return candidate;
+  const winner = betterClaudeLocalProvider(current, candidate);
+  const loser = winner === current ? candidate : current;
+  return mergeClaudeAccountKeyAliases(winner, loser);
+}
+
 function pickBetterProvider(current, candidate, multiAccount = false) {
   if (!current) return candidate;
   const winner = betterProvider(current, candidate);
@@ -662,25 +697,12 @@ function pickBetterProvider(current, candidate, multiAccount = false) {
   // In multi-account mode a balance and its credits window belong only to
   // their exact account, in both aggregation passes.
   if (multiAccount && winner.accountKey !== loser.accountKey) return winner;
-  let merged = carryProviderBalance(winner, loser);
-  if (merged.provider === 'claude' && merged.source === 'local'
-    && merged.accountKey && merged.accountKey === loser.accountKey) {
-    const accountKeyAliases = normalizeAccountKeyAliases([
-      ...(merged.accountKeyAliases || []),
-      ...(loser.accountKeyAliases || [])
-    ], merged.accountKey);
-    if (accountKeyAliases.length > 0) merged = { ...merged, accountKeyAliases };
-  }
+  const merged = mergeClaudeAccountKeyAliases(carryProviderBalance(winner, loser), loser);
   return providerPolicies[merged.provider]?.carryObservation?.(merged, loser, normalizeAccountKeyAliases) || merged;
 }
 
 function betterProvider(current, candidate) {
   if (current.stale !== candidate.stale) return current.stale ? candidate : current;
-  if (isUsableClaudeLocalReading(current) && isUsableClaudeLocalReading(candidate)
-    && current.accountKey && current.accountKey === candidate.accountKey) {
-    const timeDiff = timestampMs(candidate.updatedAt) - timestampMs(current.updatedAt);
-    if (timeDiff !== 0) return timeDiff > 0 ? candidate : current;
-  }
   const rankDiff = statusRank(candidate.status) - statusRank(current.status);
   if (rankDiff !== 0) return rankDiff > 0 ? candidate : current;
   const windowRankDiff = providerWindowRank(candidate) - providerWindowRank(current);
@@ -774,7 +796,14 @@ function aggregateLimits(devices, staleAfterMs = 0, nowMs = Date.now()) {
   }
 
   for (const [key, candidates] of candidatesByKey) {
-    byKey.set(key, candidates.reduce((current, candidate) =>
+    const localClaude = candidates.filter(isKeyedClaudeLocalRow);
+    const ordered = localClaude.length > 1
+      ? [
+          localClaude.reduce((current, candidate) => pickBetterClaudeLocalProvider(current, candidate), null),
+          ...candidates.filter((candidate) => !isKeyedClaudeLocalRow(candidate))
+        ]
+      : candidates;
+    byKey.set(key, ordered.reduce((current, candidate) =>
       pickBetterProvider(current, candidate, multiAccountProviders.has(candidate.provider)), null));
   }
   for (const candidates of groupOpenCodeCandidates(openCodeCandidates)) {

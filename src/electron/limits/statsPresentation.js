@@ -173,18 +173,29 @@ function projectClaudeLocalResetWindows(provider, nowMs) {
   }
   const allReset = activeWindows.length === 0
     && (resetKinds.length > 0 || normalizeEnumId(provider.sourceDetail) === 'reset');
-  if (resetKinds.length === 0 && !allReset) return provider;
+  const suppressResetNote = provider?.hubQuotaOnly === true
+    && Boolean(provider?.hubQuotaState)
+    && provider.hubQuotaState !== 'ok';
+  const nextResetKinds = suppressResetNote ? [] : resetKinds;
+  const nextAllReset = suppressResetNote ? false : allReset;
+  if (activeWindows.length === windows.length
+    && nextResetKinds.length === 0
+    && !nextAllReset
+    && !Array.isArray(provider.localResetKinds)
+    && provider.localAllReset !== true) {
+    return provider;
+  }
   if (activeWindows.length === windows.length
     && Array.isArray(provider.localResetKinds)
-    && provider.localResetKinds.length === resetKinds.length
-    && provider.localAllReset === allReset) {
+    && provider.localResetKinds.length === nextResetKinds.length
+    && provider.localAllReset === nextAllReset) {
     return provider;
   }
   return {
     ...provider,
     windows: activeWindows,
-    localResetKinds: resetKinds,
-    localAllReset: allReset
+    localResetKinds: nextResetKinds,
+    localAllReset: nextAllReset
   };
 }
 
