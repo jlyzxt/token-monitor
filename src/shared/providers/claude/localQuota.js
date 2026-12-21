@@ -5,9 +5,9 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { hashKey } = require('../../hashKey');
+const { isFreshClaudeLocalQuota } = require('./localQuotaFreshness');
 
 const MAX_BYTES = 4096;
-const MAX_AGE_MS = 15 * 60_000;
 const MAX_EPOCH_SECONDS = 253402300799;
 const WINDOW_NAMES = /** @type {const} */ (['five_hour', 'seven_day']);
 
@@ -34,7 +34,7 @@ function decodeLocalQuota(input, now) {
   const snapshot = objectRecord(data?.windows);
   if (data?.version !== 1 || observed === null || !snapshot) return null;
   const observedMs = Math.floor(observed * 1000);
-  if (observedMs > now || now - observedMs >= MAX_AGE_MS) return null;
+  if (!isFreshClaudeLocalQuota(observedMs, now)) return null;
   /** @type {Partial<Record<typeof WINDOW_NAMES[number], { usedPercent: number, resetsAt: string | null }>>} */
   const windows = {};
   for (const name of WINDOW_NAMES) {

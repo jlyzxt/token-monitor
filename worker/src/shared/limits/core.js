@@ -7,6 +7,7 @@ const { normalizeLimitProductId } = require('./products');
 const { staleAfterMsForSyncUpload } = require('../syncUploadInterval');
 const { LIMIT_PROVIDER_CATALOG, LIMIT_PROVIDER_IDS, VALID_LIMIT_WINDOW_METRICS, supportsManualPlanLabel } = require('./providers');
 const { providerPolicies } = require('./providerPolicies');
+const { isFreshClaudeLocalQuota } = require('../providers/claude/localQuotaFreshness');
 const { mergeCodexTransientWindows } = require('../providers/codex/corePolicy').createRetentionPolicy({ normalizeLimitsSummary, timestampMs });
 const { openCodeWindowKey, groupOpenCodeCandidates, mergeOpenCodeProviderComponents } = require('../providers/opencode/corePolicy').createComponentPolicy({
   normalizeLimitWindow, normalizeAccountKeyAliases, statusRank, timestampMs, providerWindowRank, windowOrder: ['session', 'daily', 'weekly', 'billing']
@@ -591,6 +592,9 @@ function timestampMs(value) {
 
 function isProviderStale(provider, summary, device, staleAfterMs, nowMs) {
   if (device?.stale) return true;
+  if (provider.provider === 'claude' && provider.source === 'local') {
+    return !isFreshClaudeLocalQuota(Date.parse(provider.updatedAt || ''), nowMs);
+  }
   const updatedAt = timestampMs(provider.updatedAt || summary.updatedAt);
   if (!updatedAt) return false;
   const threshold = Math.max(

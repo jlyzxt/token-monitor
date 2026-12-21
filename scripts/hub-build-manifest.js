@@ -19,6 +19,7 @@ const WORKER_SHARED_MODULES = Object.freeze([
   'limits/providerPolicies.js',
   'providers/alibaba/corePolicy.js',
   'providers/antigravity/corePolicy.js',
+  'providers/claude/localQuotaFreshness.js',
   'providers/codex/corePolicy.js',
   'providers/copilot/corePolicy.js',
   'providers/cursor/corePolicy.js',

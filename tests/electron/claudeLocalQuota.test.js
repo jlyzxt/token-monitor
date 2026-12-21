@@ -8,6 +8,7 @@ const test = require('node:test');
 const { createLimitsHistoryStore } = require('../../src/electron/limits/historyStore');
 const { createServiceStatusClient } = require('../../src/electron/serviceStatus');
 const { classifySettingsChange, limitsConfigFromSettings, usageConfigFromSettings } = require('../../src/electron/runtimeConfig');
+const { aggregateLimits } = require('../../src/shared/limits/core');
 const { collectLimitsOnce, probeLimitProvider } = require('../../src/shared/limits/collector');
 const { createLimitsRuntime } = require('../../src/shared/limits/runtime');
 const { fetchClaudeLimits, mapClaudeUsageToProvider } = require('../../src/shared/providers/claude/limits');
@@ -144,14 +145,34 @@ test('same-account cache continues the native SQLite trend and deduplicates the 
   const prior = mapClaudeUsageToProvider({ seven_day: { utilization: 10, resets_at: new Date(reset).toISOString() } },
     { accountKey, source: 'oauth', updatedAt: new Date(base).toISOString() });
   await store.record('local', { providers: [prior] });
+  const runtime = createLimitsRuntime(
+    { ...opt, limitsRefreshMs: 60_000, claudeLocalQuotaAccountKey: accountKey },
+    { ...deps, now: () => now, autoStart: false }
+  );
+  t.after(() => runtime.stop());
+  const aggregate = (limits, at = now, deviceStale = false) =>
+    aggregateLimits([{ deviceId: opt.deviceId, stale: deviceStale, limits }], 0, at);
   let row;
-  for (const used of [14, 18]) {
-    now += 5 * 60_000;
-    write(cache(now - 1000, used));
-    row = (await collectLimitsOnce({ ...opt, claudeLocalQuotaAccountKey: accountKey }, { ...deps, now: () => now })).providers[0];
-    assert.equal(row.updatedAt, new Date(now - 1000).toISOString());
-    await store.record('local', { providers: [row] });
-    await store.record('local', { providers: [row] });
+  for (const [used, ageMinutes] of [[14, 3], [18, 10]]) {
+    now += 20 * 60_000;
+    const observed = now - ageMinutes * 60_000;
+    write(cache(observed, used));
+    await runtime.refresh({ provider: 'claude' }, 'manual');
+    const snapshot = runtime.getSnapshot();
+    assert.equal(snapshot.refreshMs, 60_000);
+    const limits = aggregate(snapshot);
+    row = limits.providers[0];
+    assert.equal(row.updatedAt, new Date(observed).toISOString());
+    assert.equal(row.stale, false);
+    assert.equal(aggregate(snapshot, now, true).providers[0].stale, true);
+    assert.equal(aggregate(snapshot, observed + 15 * 60_000 - 1).providers[0].stale, false);
+    const expired = aggregate({ ...snapshot, refreshMs: 30 * 60_000 }, observed + 15 * 60_000);
+    assert.equal(expired.providers[0].stale, true);
+    assert.equal(aggregate(snapshot, observed - 1).providers[0].stale, true);
+    assert.equal(aggregate({ ...snapshot, providers: [{ ...row, source: 'oauth' }] }).providers[0].stale, true);
+    await store.record('local', limits);
+    await store.record('local', limits);
+    await store.record('local', expired);
   }
   const result = await store.query('local', row);
   assert.equal(result.persistent, true);
