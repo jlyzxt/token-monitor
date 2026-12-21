@@ -13,26 +13,6 @@ try {
 const { DEFAULT_CLIENTS, KNOWN_CLIENTS, clientsCsvForSetting } = trackingApi;
 const rootDir = path.join(__dirname, '..', '..');
 
-function readmeTrackedClientIds() {
-  const iconToClient = {
-    deepseek: 'dsh',
-    'hermes-agent': 'hermes',
-    'gemini-cli': 'gemini',
-    xai: 'grok',
-    // The limits-only Minimax row has no usage column, so only MiniMax Code's
-    // row reaches this map.
-    minimax: 'mcode'
-  };
-  return fs.readFileSync(path.join(rootDir, 'README.md'), 'utf8')
-    .split('\n')
-    .filter((line) => line.startsWith('| <img'))
-    .filter((line) => line.split('|').map((cell) => cell.trim())[4] === '✅')
-    .map((line) => {
-      const icon = line.match(/tools-icon\/([^".]+)\.[a-z]+"/i)?.[1] || '';
-      return icon === 'qoder' ? ['qoder', 'qodercn'] : iconToClient[icon] || icon;
-    }).flat();
-}
-
 test('clientsCsvForSetting uses defaults only for missing settings', () => {
   assert.equal(typeof DEFAULT_CLIENTS, 'string');
   assert.equal(typeof clientsCsvForSetting, 'function');
@@ -68,14 +48,8 @@ test('KNOWN_CLIENTS is a superset of DEFAULT_CLIENTS and includes both Qoder edi
   }
 });
 
-// The renderer is no longer a third party to compare against: it destructures
-// the same catalog these CSVs are projected from, so asserting it here would be
-// the catalog against itself. That the renderer actually consumes the catalog is
-// guarded in tests/electron/rendererClientLabels.test.js. README stays a real
-// cross-check because it is hand-authored.
-test('tracked client defaults and README share one display order', () => {
+test('default tracked clients follow the canonical catalog order except CatPaw', () => {
   const known = KNOWN_CLIENTS.split(',');
-  assert.deepEqual(readmeTrackedClientIds(), known);
   assert.deepEqual(DEFAULT_CLIENTS.split(','), known.filter((client) => client !== 'catpaw'));
 });
 

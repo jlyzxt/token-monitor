@@ -64,7 +64,7 @@ Before stopping the Hub or closing SSH, quit the desktop app (**Quit Token Monit
 ## Requirements
 
 - Node.js 22.22.0 or later and npm. Only source installs require Git.
-- A running hub the agent can reach: the in-widget hub, a Node hub, or a Cloudflare Worker (see [Multi-device sync](../README.md#multi-device-sync)), with its URL and shared secret.
+- A running hub the agent can reach: the in-widget hub, a Node hub, or a Cloudflare Worker (see [Multi-device sync](architecture/hub-sync.md)), with its URL and shared secret.
 
 ## Install from source
 

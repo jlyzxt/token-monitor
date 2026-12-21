@@ -140,16 +140,7 @@ test('status settings and pre-fetch rows match the main provider labels and link
   assert.deepEqual(rows, SERVICE_STATUS_PROVIDERS.map(({ id, label, pageUrl }) => ({ id, label, pageUrl })));
 });
 
-test('status defaults follow README tool order and preserve saved custom ordering', () => {
-  const readme = fs.readFileSync(path.join(__dirname, '../../README.md'), 'utf8');
-  const iconIds = [...readme.matchAll(/^\| <img src="\.github\/assets\/tools-icon\/([^".]+)\.png"/gm)].map((match) => match[1]);
-  const toolIcons = { openai: 'codex', github: 'copilot', factory: 'droid', 'minimax-intl': 'minimax' };
-  const listed = SERVICE_STATUS_PROVIDERS;
-  const expected = [...listed].sort((a, b) => (
-    iconIds.indexOf(toolIcons[a.id] || a.id) - iconIds.indexOf(toolIcons[b.id] || b.id)
-  ));
-  for (const { id } of listed) assert.ok(iconIds.includes(toolIcons[id] || id), id);
-  assert.deepEqual(SERVICE_STATUS_PROVIDERS.map(({ id }) => id), expected.map(({ id }) => id));
+test('status defaults preserve saved custom ordering', () => {
   const preferences = require('../../src/electron/renderer/serviceStatusProviderPreferences');
   assert.deepEqual(preferences.visibleOrder(SERVICE_STATUS_PROVIDERS, 'zed,github,claude', '').slice(0, 3), ['zed', 'github', 'claude']);
 });

@@ -52,7 +52,7 @@ npm 版不會自動複製 Hub 資料庫。首次啟動前，請先備份資料�
 ## 前置需求
 
 - Node.js 22.22.0 或更新版本及 npm。只有從原始碼安裝才需要 Git。
-- 一個 agent 連得到的 hub：小工具內建 hub、Node hub 或 Cloudflare Worker（見[多裝置同步](../README.zh-TW.md#多裝置同步)），並準備好它的 URL 與共享密鑰。
+- 一個 agent 連得到的 hub：小工具內建 hub、Node hub 或 Cloudflare Worker（見[多裝置同步](architecture/hub-sync.md)），並準備好它的 URL 與共享密鑰。
 
 ## 從原始碼安裝
 

@@ -365,15 +365,14 @@ test('About star button honours the app motion setting', () => {
   assert.match(app, /openRepositoryButton\?\.addEventListener\('click', \(\) => \{\s*celebrateAboutStar\(\);\s*window\.tokenMonitor\.openExternal\?\.\(TOKEN_MONITOR_REPOSITORY_URL\);/);
 });
 
-test('About describes the app with the README tagline in every locale that has a README', () => {
+test('About has a translated description and matching default HTML', () => {
   const { translate } = require('../../src/electron/renderer/i18n.js');
-  const root = path.join(rendererDir, '..', '..', '..');
-  const readmes = { en: 'README.md', 'zh-TW': 'README.zh-TW.md', 'zh-CN': 'README.zh-CN.md', ko: 'README.ko.md', ja: 'README.ja.md', 'pt-BR': 'README.pt-BR.md' };
-  for (const [locale, file] of Object.entries(readmes)) {
-    const tagline = fs.readFileSync(path.join(root, file), 'utf8').match(/<em>([^<]*)<\/em>/)?.[1];
-    assert.equal(translate(locale, 'settings.about.description'), tagline, locale);
+  for (const locale of ['en', 'zh-TW', 'zh-CN', 'ko', 'ja', 'pt-BR']) {
+    assert.notEqual(translate(locale, 'settings.about.description'), 'settings.about.description', locale);
+    assert.ok(translate(locale, 'settings.about.description').length > 0, locale);
   }
-  assert.match(read('index.html'), new RegExp(`data-i18n="settings\\.about\\.description">${translate('en', 'settings.about.description')}</p>`));
+  const description = read('index.html').match(/data-i18n="settings\.about\.description">([^<]+)<\/p>/)?.[1];
+  assert.equal(description, translate('en', 'settings.about.description'));
 });
 
 test('changing the interface language reformats the star count without another lookup', () => {

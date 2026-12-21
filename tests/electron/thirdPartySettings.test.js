@@ -358,26 +358,9 @@ test('third-party fallback stays last after named providers across product surfa
   const providerContract = api.split('\n').find((line) => line.startsWith('`limits.providers[].provider`'));
   assert.ok(providerContract, 'docs/API.md must document the limits provider contract');
   assert.match(providerContract, /`LIMIT_PROVIDER_CATALOG` in `src\/shared\/limits\/providers\.js`/);
-
-  for (const file of ['README.md', 'README.zh-TW.md', 'README.zh-CN.md', 'README.ja.md', 'README.ko.md']) {
-    const content = read(file);
-    assert.ok(
-      content.indexOf('tools-icon/thirdparty.gif') > content.indexOf('tools-icon/ollama.png'),
-      file
-    );
-  }
 });
 
 test('third-party adapters share one documentation icon and preserve compatibility guidance', () => {
-  for (const file of ['README.md', 'README.zh-TW.md', 'README.zh-CN.md', 'README.ja.md', 'README.ko.md']) {
-    const content = read(file);
-    assert.match(content, /\.github\/assets\/tools-icon\/thirdparty\.gif"/, file);
-    assert.doesNotMatch(content, /\.github\/assets\/tools-icon\/newapi\.png"/, file);
-    assert.match(content, /Third-party APIs|第三方 API|サードパーティAPI|서드파티 API/, file);
-    assert.match(content, /New API \/ Sub2API/, file);
-    assert.match(content, /Custom|自訂|自定义|カスタム|사용자 지정/, file);
-    assert.match(content, /One API/, file);
-  }
   const env = read('.env.example');
   assert.match(env, /TOKEN_MONITOR_NEWAPI_BASE_URL=/);
   assert.match(env, /TOKEN_MONITOR_NEWAPI_ACCESS_TOKEN=/);

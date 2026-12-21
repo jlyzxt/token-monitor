@@ -52,7 +52,7 @@ npm 版不会自动复制 Hub 数据库。首次启动前，请先备份数据�
 ## 前置条件
 
 - Node.js 22.22.0 或更高版本及 npm。只有从源码安装才需要 Git。
-- 一个 agent 能访问到的 hub：widget 内置 hub、Node hub 或 Cloudflare Worker（见 [多设备同步](../README.zh-CN.md#多设备同步)），并准备好它的 URL 与共享密钥。
+- 一个 agent 能访问到的 hub：widget 内置 hub、Node hub 或 Cloudflare Worker（见 [多设备同步](architecture/hub-sync.md)），并准备好它的 URL 与共享密钥。
 
 ## 从源码安装
 
