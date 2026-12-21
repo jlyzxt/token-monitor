@@ -116,15 +116,19 @@ test('successive Claude restores preserve each credential when the legacy ID is 
 
 test('legacy Claude Settings save uses the fixed credential IPC path', async () => {
   const main = fs.readFileSync(require.resolve('../../src/electron/main.js'), 'utf8');
-  const line = main.split('\n').find(line => line.includes("ipcMain.handle('limits:saveCredential'"));
+  const start = main.indexOf("ipcMain.handle('limits:saveCredential'");
+  const source = main.slice(start, main.indexOf('\n  getLimitsHistoryController().register()', start));
   let handler;
+  let cacheMode = false;
   const fixed = [];
-  Function('ipcMain', 'ACCOUNT_SLOT_PROVIDER_IDS', 'credentialCommands', 'accountSlotService', line)(
+  Function('ipcMain', 'ACCOUNT_SLOT_PROVIDER_IDS', 'credentialCommands', 'accountSlotService', 'claudeLocalQuotaEnabled', source)(
     { handle: (_channel, fn) => { handler = fn; } }, new Set(['claude', 'qoder']),
     { hasRetainedCredential: () => false, saveCredential: (...args) => fixed.push(args) },
-    { add: () => ({ errorCode: 'providerEditorRequired' }) });
+    { add: () => ({ errorCode: 'providerEditorRequired' }) }, () => cacheMode);
   const values = { claudeWebCookie: 'fixture-cookie', claudeWebOrganizationId: 'fixture-org' };
   await handler(null, 'claude', values);
+  cacheMode = true;
+  assert.deepEqual(await handler(null, 'claude', values), { ok: false, saved: false });
   assert.deepEqual(fixed, [['claude', values]]);
 });
 
@@ -363,7 +367,7 @@ test('fixed-form IPC adds ordinary slots and edits retained credentials in place
   const vm = require('node:vm');
   const start = main.indexOf("ipcMain.handle('limits:saveCredential'");
   let save;
-  vm.runInNewContext(main.slice(start, main.indexOf('\n', start)), {
+  vm.runInNewContext(main.slice(start, main.indexOf('\n  getLimitsHistoryController().register()', start)), {
     ipcMain: { handle: (_channel, handler) => { save = handler; } },
     ACCOUNT_SLOT_PROVIDER_IDS: new Set(['volcengine', 'qoder']),
     credentialCommands: { hasRetainedCredential: id => id === 'volcengine', saveCredential: () => 'fixed' },

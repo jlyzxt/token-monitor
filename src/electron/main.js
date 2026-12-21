@@ -35,6 +35,7 @@ const { clearBackgroundImage, getBackgroundImage, importBackgroundImage } = requ
 const { createClientSourceIpcHandlers } = require('./clientSourceIpc');
 const { detectWslClientsAsync } = require('../shared/wslUsage');
 const { createClaudeWebFetch } = require('./providers/claude/webFetch');
+const { fenceClaudeTransport, isClaudeNetworkUrl, normalizeClaudeLocalQuotaAccountKey } = require('../shared/providers/claude/localQuota');
 const { createMimoExchangeFetch } = require('./providers/mimo/exchangeFetch');
 
 
@@ -82,17 +83,20 @@ const {
 // event and Electron pops a "JavaScript error in the main process" dialog.
 installSafeStdout();
 const resolveLimitsCliEnv = createLimitsCliEnvironment({ getSettings: () => settings || {} });
-const electronClaudeWebFetch = createClaudeWebFetch(net, claudeWebEnvironmentFetch, () => sessionProxy.ensureReady());
+function claudeLocalQuotaEnabled() { return settings?.claudeLocalQuotaEnabled === true; }
+const electronClaudeWebFetch = fenceClaudeTransport(
+  createClaudeWebFetch(net, claudeWebEnvironmentFetch, () => sessionProxy.ensureReady()), claudeLocalQuotaEnabled
+);
 const electronWorkbuddyLocalAuth = createWorkbuddyLocalAuth({
   fetch: electronLimitsFetch()
 });
 // Provider HTTP requests, native transports and quota subprocesses resolve
 // their routes from the desktop settings. Local Antigravity RPC is loopback.
 function electronLimitsFetch() {
-  return createElectronLimitsFetch({
+  return fenceClaudeTransport(createElectronLimitsFetch({
     net: { fetch: createProxyReadyFetch(net.fetch.bind(net), () => sessionProxy.ensureReady()) },
     getRoute: networkProxyRoute
-  });
+  }), claudeLocalQuotaEnabled);
 }
 
 // Read per request: the app proxy setting can change after a caller captured
@@ -560,7 +564,10 @@ let rendererViewState = normalizeInitialRendererViewState();
 // Cursor's status page now redirects to status.x.ai, which is unreachable from
 // mainland China without a proxy — on the global fetch that card would read
 // "Unable to check status" on exactly the networks this transport exists for.
-const serviceStatusClient = createServiceStatusClient({ fetchImpl: electronLimitsFetch() });
+const serviceStatusClient = createServiceStatusClient({
+  fetchImpl: electronLimitsFetch(),
+  isProviderEnabled: (id) => id !== 'claude' || !claudeLocalQuotaEnabled()
+});
 const codexResetForecastClient = createCodexResetForecastClient({
   fetchImpl: electronLimitsFetch()
 });
@@ -1901,6 +1908,8 @@ function readSettings() {
     Object.assign(merged, view.preferences);
     homeLimitDisplayModePending = view.homeLimitDisplayModePending;
     merged.claudeCliFallbackEnabled = parseBoolean(merged.claudeCliFallbackEnabled, true);
+    merged.claudeLocalQuotaEnabled = merged.claudeLocalQuotaEnabled === true;
+    merged.claudeLocalQuotaAccountKey = normalizeClaudeLocalQuotaAccountKey(merged.claudeLocalQuotaAccountKey);
     merged.antigravityQuotaSource = normalizeAntigravityQuotaSource(saved.antigravityQuotaSource);
     delete merged.antigravityLocalLimitsEnabled;
     merged.codexResetForecastEnabled = parseBoolean(merged.codexResetForecastEnabled, false);
@@ -4522,8 +4531,8 @@ function settingsForRenderer() {
     antigravityManagedAccounts: antigravityAccountsForRenderer(),
     workbuddyManagedAccounts: workbuddyAccountsForRenderer(),
     mimoManagedAccounts: mimoAccountsForRenderer(),
-    claudeWebLegacyAccount: claude.legacyAccount(),
-    claudeWebLoginStatuses: claude.loginStatuses(),
+    claudeWebLegacyAccount: claudeLocalQuotaEnabled() ? null : claude.legacyAccount(),
+    claudeWebLoginStatuses: claudeLocalQuotaEnabled() ? {} : claude.loginStatuses(),
     effectiveRates,
     rateCache,
     windowToggleShortcutStatus: currentWindowToggleShortcutStatus()
@@ -7827,6 +7836,8 @@ app.whenReady().then(() => {
       limitsHistoryOpenMode: normalizeHistoryOpenMode(patch.limitsHistoryOpenMode ?? settings.limitsHistoryOpenMode),
       claudePrepaidBalanceEnabled: parseBoolean(patch.claudePrepaidBalanceEnabled ?? settings.claudePrepaidBalanceEnabled, true),
       claudeCliFallbackEnabled: parseBoolean(patch.claudeCliFallbackEnabled ?? settings.claudeCliFallbackEnabled, true),
+      claudeLocalQuotaEnabled: (patch.claudeLocalQuotaEnabled ?? settings.claudeLocalQuotaEnabled) === true,
+      claudeLocalQuotaAccountKey: normalizeClaudeLocalQuotaAccountKey(patch.claudeLocalQuotaAccountKey ?? settings.claudeLocalQuotaAccountKey),
       antigravityQuotaSource: normalizeAntigravityQuotaSource(patch.antigravityQuotaSource ?? settings.antigravityQuotaSource),
       codexResetForecastEnabled: parseBoolean(patch.codexResetForecastEnabled ?? settings.codexResetForecastEnabled, false),
       workbuddyQuotaTotalEnabled: parseBoolean(patch.workbuddyQuotaTotalEnabled ?? settings.workbuddyQuotaTotalEnabled, false),
@@ -8361,6 +8372,7 @@ app.whenReady().then(() => {
     return true;
   });
   ipcMain.handle('app:openExternal', (_event, url) => {
+    if (claudeLocalQuotaEnabled() && isClaudeNetworkUrl(url)) return { ok: false, error: 'Claude local quota mode' };
     if (!isAllowedExternalUrl(url)) return { ok: false, error: 'url not in allowlist' };
     return shell.openExternal(url)
       .then(() => ({ ok: true }))
@@ -8391,13 +8403,19 @@ app.whenReady().then(() => {
   ipcMain.handle('appUpdate:install', () => installDownloadedAppUpdate());
   ipcMain.handle('appUpdate:dismiss', (_event, version) => dismissAppUpdateVersion(version));
   ipcMain.handle('claude:accounts', () => claudeAccountService().accounts());
-  ipcMain.handle('claude:saveWebAccount', (_event, values) => claudeAccountService().saveAccount(values));
+  ipcMain.handle('claude:saveWebAccount', (_event, values) => claudeLocalQuotaEnabled()
+    ? { ok: false, saved: false } : claudeAccountService().saveAccount(values));
   ipcMain.handle('claude:removeWebAccount', (_event, id) => claudeAccountService().removeAccount(String(id || '')));
   ipcMain.handle('claude:setAccountEnabled', (_event, id, enabled) => claudeAccountService().setAccountEnabled(String(id || ''), enabled));
   // Claude managed accounts have their own IPC. This form serves the legacy Web lane.
-  ipcMain.handle('limits:saveCredential', (_event, providerId, values) => providerId !== 'claude' && ACCOUNT_SLOT_PROVIDER_IDS.has(providerId) && !credentialCommands.hasRetainedCredential(providerId) ? accountSlotService.add(providerId, values) : credentialCommands.saveCredential(providerId, values));
+  ipcMain.handle('limits:saveCredential', (_event, providerId, values) => {
+    if (providerId === 'claude' && claudeLocalQuotaEnabled()) return { ok: false, saved: false };
+    return providerId !== 'claude' && ACCOUNT_SLOT_PROVIDER_IDS.has(providerId) && !credentialCommands.hasRetainedCredential(providerId)
+      ? accountSlotService.add(providerId, values) : credentialCommands.saveCredential(providerId, values);
+  });
   getLimitsHistoryController().register();
-  ipcMain.handle('limits:listOrganizationChoices', (_event, providerId) => credentialCommands.listOrganizationChoices(providerId));
+  ipcMain.handle('limits:listOrganizationChoices', (_event, providerId) => providerId === 'claude' && claudeLocalQuotaEnabled()
+    ? { status: 'unavailable', choices: [] } : credentialCommands.listOrganizationChoices(providerId));
   ipcMain.handle('limits:clearCredential', (_event, providerId) => credentialCommands.clearCredential(providerId));
   // Explicit panel refreshes collect only their provider. Save and clear reuse
   // the refresh scheduled by the credential settings write above. A quota row's

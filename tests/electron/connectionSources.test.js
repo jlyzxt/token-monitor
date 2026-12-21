@@ -251,7 +251,7 @@ test('provider headers retain state and action tags without connection capabilit
     const source = app.slice(app.indexOf('    const tagInfos = pluginModule'), app.indexOf('    copy.append(nameLine);'));
     vm.runInNewContext(source, {
       pluginModule: null, provider: { provider: id, status: 'unauthorized', source: 'oauth' },
-      provenance: null, id, isEnabled: true, accountGroup: {}, actions: tags, row,
+      provenance: null, id, isEnabled: true, accountGroup: {}, localClaude: false, actions: tags, row,
       state: { settings: { limitConnectionSources: limitConnectionSourcesForRenderer() } },
       limitProviderPresentationApi: presentation,
       document: { createElement: () => ({ classList: { add() {} } }) },

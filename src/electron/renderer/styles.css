@@ -3756,6 +3756,10 @@ p.settings-list-group-label { padding: 2px 0 0; }
   min-width: 0;
   margin-left: 0;
 }
+.claude-local-quota-mode .limit-provider-account-group,
+.claude-local-quota-mode .limit-provider-actions > #claudeAccountStatus {
+  display: none;
+}
 .limit-provider-account-group > .settings-group-header {
   display: none;
 }

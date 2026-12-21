@@ -14303,7 +14303,11 @@ function renderLimitProviderCheckboxesNow() {
     const actions = document.createElement('span');
     actions.className = 'limit-provider-actions';
     const provenance = limitProviderProvenance(provider);
-    const sources = limitProviderPresentationApi.connectionSources(id, state.settings?.limitConnectionSources || []);
+    const localClaude = id === 'claude' && state.settings?.claudeLocalQuotaEnabled === true;
+    row.classList.toggle('claude-local-quota-mode', localClaude);
+    const sources = localClaude
+      ? [{ id: 'local', kind: 'file', relation: 'alternative', labelKey: 'settings.limits.claudeLocalQuotaSource' }]
+      : limitProviderPresentationApi.connectionSources(id, state.settings?.limitConnectionSources || []);
     const accountGroup = limitProviderAccountGroup(id);
     const pluginModule = state.pluginCatalog?.limits?.modules?.find(module => module.id === id);
     const tagInfos = pluginModule
@@ -14323,7 +14327,7 @@ function renderLimitProviderCheckboxesNow() {
       if ((pluginModule || detected || !isEnabled) && tagInfo.kind === 'status') continue;
       // Account groups own their configuration summary on the right. Avoid
       // repeating "Not set up" beside the same account state, as with Codex.
-      if (accountGroup && provider.status === 'notConfigured' && tagInfo.kind === 'status') continue;
+      if (accountGroup && !localClaude && provider.status === 'notConfigured' && tagInfo.kind === 'status') continue;
       const tag = document.createElement('span');
       tag.className = `limit-provider-tag limit-provider-tag-${tagInfo.kind}`;
       if (tagInfo.tone) tag.classList.add(`limit-provider-tag-${tagInfo.tone}`);
@@ -14425,14 +14429,14 @@ function renderLimitProviderCheckboxesNow() {
         accountGroup.classList.add('limit-provider-account-group');
       }
       if (sources.length) connection = limitProviderConnectionDetail(
-        id, sources, isEnabled ? strictLocalProviderStatuses(id) : [],
+        id, sources, isEnabled ? strictLocalProviderStatuses(id).filter(reading => !localClaude || reading.source === 'local') : [],
         id === 'antigravity' ? previousAntigravityConnection : null
       );
       if (connection && !connection.isConnected) optionsInner.append(connection);
       optionsContainer.append(optionsInner);
       const toggleOptions = () => {
         const opening = state.limitProviderSettingsExpanded !== id;
-        const accountToggle = accountGroup?.querySelector(':scope > .settings-group-header');
+        const accountToggle = localClaude ? null : accountGroup?.querySelector(':scope > .settings-group-header');
         const accountOpen = accountToggle?.getAttribute('aria-expanded') === 'true';
         if (accountToggle && accountOpen !== opening) accountToggle.click();
         else setLimitProviderSettingsExpanded(opening ? id : '');
@@ -14483,6 +14487,9 @@ function renderLimitProviderCheckboxesNow() {
     if (usageItems.length) optionsInner?.append(limitProviderUsageItemsList(id, usageItems, reusableSettingInputs));
     const settingsList = settings ? limitProviderSettingsList(id, settings, reusableSettingInputs) : null;
     if (settingsList) optionsInner.append(settingsList);
+    if (id === 'claude' && state.appInfo?.platform === 'darwin') {
+      optionsInner.append(claudeLocalQuotaHistorySetting());
+    }
     if (pluginModule) {
       const authorSettings = pluginLimitSettings?.node(pluginModule);
       if (authorSettings?.isConnected) moveLimitProviderLiveNode(optionsInner, authorSettings);
@@ -14882,6 +14889,11 @@ function setLimitProviderSettingsExpanded(providerId) {
 // section footer, which is reserved for settings that apply to every provider.
 const LIMIT_PROVIDER_SETTINGS = {
   claude: [{
+    key: 'claudeLocalQuotaEnabled',
+    titleKey: 'settings.limits.claudeLocalQuota',
+    descKey: 'settings.limits.claudeLocalQuotaDesc',
+    defaultValue: false
+  }, {
     key: 'claudePrepaidBalanceEnabled',
     titleKey: 'settings.limits.prepaidBalance',
     descKey: 'settings.limits.prepaidBalanceDesc',
@@ -14950,6 +14962,8 @@ function limitProviderSettingsRenderSignature(readingDevices) {
       limitProviderOrderApi.orderedLimitProviders(desktopLimitProviders(), settings.limitProviderOrder).map(({ id }) => id),
       settings.deviceId || '',
       settings.antigravityQuotaSource,
+      settings.claudeLocalQuotaAccountKey,
+      state.appInfo?.platform,
       state.antigravityQuotaSourcePending,
       settingValues,
       state.limitProviderSettingsExpanded
@@ -14964,6 +14978,44 @@ function limitProviderSettingsRenderSignature(readingDevices) {
     providers: (state.stats?.limits?.providers || []).map(providerSignature),
     devices: (state.stats?.devices || []).map(deviceSignature)
   });
+}
+
+function claudeLocalQuotaHistorySetting() {
+  const group = document.createElement('div');
+  group.className = 'settings-nested-list';
+  const row = document.createElement('label');
+  row.className = 'settings-item';
+  const title = document.createElement('span');
+  title.className = 'settings-item-title';
+  title.textContent = t('settings.limits.claudeLocalQuotaHistory');
+  const select = document.createElement('select');
+  select.id = 'claudeLocalQuotaAccountKey';
+  const selected = state.settings?.claudeLocalQuotaAccountKey || '';
+  const add = (value, label) => {
+    const option = document.createElement('option');
+    option.value = value;
+    option.textContent = label;
+    select.append(option);
+  };
+  add('', t('settings.limits.claudeLocalQuotaSeparateHistory'));
+  const seen = new Set();
+  for (const account of strictLocalProviderStatuses('claude')) {
+    const key = account.accountKey || '';
+    if (!/^sha256:[a-f0-9]{64}$/.test(key) || account.source === 'local' || seen.has(key)) continue;
+    seen.add(key);
+    const email = state.settings?.maskLimitAccountEmails === true
+      ? accountIdentityApi.maskEmailAddress(account.accountEmail || '') : account.accountEmail;
+    add(key, email || account.accountName || account.accountLabel || key.slice(7, 19));
+  }
+  if (selected && !seen.has(selected)) add(selected, selected.slice(7, 19));
+  select.value = selected;
+  select.addEventListener('change', () => void saveSettings({ claudeLocalQuotaAccountKey: select.value }));
+  row.append(title, select);
+  const note = document.createElement('div');
+  note.className = 'settings-note';
+  note.textContent = t('settings.limits.claudeLocalQuotaHistoryDesc');
+  group.append(row, note);
+  return group;
 }
 
 function limitProviderSettingsList(providerId, settings, reusableInputs = null) {
@@ -14987,7 +15039,11 @@ function limitProviderSettingsList(providerId, settings, reusableInputs = null) 
     const existingInput = reusableInputs?.get(inputKey);
     const input = existingInput || document.createElement('input');
     input.type = 'checkbox';
-    const available = !setting.requiresConfiguredKey || Boolean(state.settings?.[setting.requiresConfiguredKey]);
+    const localMode = providerId === 'claude' && state.settings?.claudeLocalQuotaEnabled === true;
+    const isLocalSwitch = setting.key === 'claudeLocalQuotaEnabled';
+    const available = (!setting.requiresConfiguredKey || Boolean(state.settings?.[setting.requiresConfiguredKey]))
+      && (!localMode || isLocalSwitch)
+      && (!isLocalSwitch || localMode || state.appInfo?.platform === 'darwin');
     const storedValue = state.settings?.[setting.key];
     const defaultValue = setting.defaultValue !== false;
     input.checked = available && (storedValue === undefined ? defaultValue : storedValue !== false);

@@ -1147,6 +1147,14 @@ function createLimitsRuntime(initialOptions = {}, deps = {}) {
     const previousProviders = configuredProviders;
     const previousConfig = config;
     config = { ...config, ...cloneValue(nextOptions) };
+    const claude = lanes.get('claude');
+    if (claude && (previousConfig.claudeLocalQuotaEnabled !== config.claudeLocalQuotaEnabled
+      || (config.claudeLocalQuotaEnabled === true && previousConfig.claudeLocalQuotaAccountKey !== config.claudeLocalQuotaAccountKey))) {
+      cancelLane(claude, 'settings-change');
+      resetRetryPolicy(claude);
+      claude.identities.clear();
+      claude.accountRevisions.clear();
+    }
     const antigravity = lanes.get('antigravity');
     const antigravityMode = normalizeAntigravityQuotaSource(config.antigravityQuotaSource);
     if (antigravity && normalizeAntigravityQuotaSource(previousConfig.antigravityQuotaSource) !== antigravityMode) {
@@ -1321,6 +1329,9 @@ function createLimitsRuntime(initialOptions = {}, deps = {}) {
 
   for (const row of normalizeLimitsSummary(config.previousLimits || {}).providers) {
     if (!configuredProviders.has(row.provider)) continue;
+    // A startup anchor is not evidence that the cache still exists or belongs to
+    // the selected history. In cache mode the first observation comes from disk.
+    if (row.provider === 'claude' && (config.claudeLocalQuotaEnabled === true || row.source === 'local')) continue;
     if (row.provider === 'antigravity' && !antigravityQuotaSourceAllows(normalizeAntigravityQuotaSource(config.antigravityQuotaSource), row.source)) continue;
     const lane = laneFor(row.provider);
     const identityKey = rowIdentityKey(row);

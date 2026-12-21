@@ -52,6 +52,7 @@ function harness(settings, setProxy, closeAllConnections = async () => {}) {
   };
   const context = vm.createContext({
     ...proxy, createClaudeWebFetch, createElectronLimitsFetch,
+    fenceClaudeTransport: require('../../src/shared/providers/claude/localQuota').fenceClaudeTransport,
     createMimoExchangeFetch: (options) => createMimoExchangeFetch({ ...options,
       fetch: async (url) => { sent.push({ kind: 'mimo-request', url, route }); return 'exchanged'; }
     }),
@@ -59,7 +60,8 @@ function harness(settings, setProxy, closeAllConnections = async () => {}) {
   });
   // Execute the actual main-process transport wiring, including the lazy
   // callback used by transports constructed before sessionProxy is declared.
-  const web = main.match(/^const electronClaudeWebFetch = .+;$/m)[0];
+  const web = main.slice(main.indexOf('function claudeLocalQuotaEnabled() {'),
+    main.indexOf('const electronWorkbuddyLocalAuth ='));
   const wiring = main.slice(main.indexOf('function electronLimitsFetch() {'), main.indexOf('function electronProviderDeps('));
   vm.runInContext(`${web}\n${wiring}`, context);
   return { context, sent, applied,
@@ -237,4 +239,12 @@ test('an aborted readiness wait never sends the deferred request', async () => {
   pending.resolve();
   await flush();
   assert.equal(h.sent.length, 0);
+});
+
+test('cache mode stops the wired native and generic Claude transports before they apply a route', () => {
+  const h = harness({ proxyUrl: 'http://127.0.0.1:7897', claudeLocalQuotaEnabled: true }, async () => {});
+  assert.throws(() => h.web({}), { status: 'unavailable' });
+  assert.throws(() => h.limits()('https://api.anthropic.com/api/oauth/usage'), { status: 'unavailable' });
+  assert.deepEqual(h.applied, []);
+  assert.deepEqual(h.sent, []);
 });

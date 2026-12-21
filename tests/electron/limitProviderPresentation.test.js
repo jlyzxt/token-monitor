@@ -2872,7 +2872,7 @@ test('account and automatic provider panels reuse the original account summary g
   assert.match(renderSettings, /disclosureIcon\.className = 'cursor-disclosure-icon'/);
   assert.match(renderSettings, /disclosure\.append\(disclosureIcon\)/);
   assert.match(renderSettings, /moveLimitProviderLiveNode\(actions, accountStatus\)/);
-  assert.match(renderSettings, /accountGroup && provider\.status === 'notConfigured'/);
+  assert.match(renderSettings, /accountGroup && !localClaude && provider\.status === 'notConfigured'/);
   assert.match(renderSettings, /main\.append\(disclosure, copy, actions\)/);
   assert.doesNotMatch(renderSettings, /limit-provider-disclosure/);
   assert.doesNotMatch(renderSettings, /view-subgroup-toggle|view-subgroup-icon/);

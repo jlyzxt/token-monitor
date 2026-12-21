@@ -85,6 +85,28 @@ The desktop **Allow Claude CLI fallback** setting defaults on. Turning it off pr
 
 An identity-resolution failure after successful OAuth quota is not allowed to fall through and mint a differently keyed CLI row. The limits runtime retains the previous stable account instead.
 
+### Local quota cache on macOS
+
+Under **Settings → Limits → Claude**, enable **Use local Claude quota cache** to read CCGuard's
+existing per-user cache at `~/Library/Application Support/CCGuard Quota/usage.json`.
+This mode is opt-in and local to this desktop. It never asks CCGuard to refresh. Both manual
+and scheduled refreshes read only the file and skip Claude OAuth, Web accounts, credential validation,
+CLI fallback and the Claude service-status poll. Other providers and Claude transcript-based token
+and cost accounting are unchanged.
+
+The version 1 file contains `observed_at` (Unix seconds) and `windows` with `five_hour` and/or
+`seven_day` entries (`used_percentage` and `resets_at` in Unix seconds, or null). Only the intended
+user's private cache file is read. A missing, invalid or at least 15-minute-old snapshot is not recorded
+as a new reading. An expired quota window is ignored and a missing reset is not invented. Refreshing
+repeatedly does not change the observation time. The cache cannot supply model-specific windows or
+prepaid credits.
+
+By default, the native quota history keeps the cache in a separate, device-specific stream. To continue
+an existing account's trend, choose that account under **Local Claude quota history** before enabling
+the cache, but only if you know the cache belongs to it. No account is inferred from a cache or checked
+online. If the cache starts reporting a different account, remove the old association before recording
+new readings. History already stored is not deleted when switching sources.
+
 ### CLI probe isolation
 
 CLI `/usage` prefers print mode on recognized stable releases at or above `2.1.178`, a conservative compatibility gate. Older, prerelease or unknown versions use the original path: PTY on macOS/Linux, direct `/usage` with stdin closed on Windows. Ordinary version/print failures or output without parseable session or all-model weekly quota fall back once. Every attempt revalidates its cwd; unsafe-directory/pin failures, rejected required flags, overflow, cancellation or cleanup failure stop without fallback. Timed-out or cancelled print processes must finish cleanup before fallback starts. Cleanup covers ordinary POSIX process-group descendants and Windows `.cmd` trees, but not deliberately daemonized descendants. Delegated macOS `/status` remains PTY-based: printed quota may be cached and does not prove an OAuth refresh.

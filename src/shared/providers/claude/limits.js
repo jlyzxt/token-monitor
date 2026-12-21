@@ -15,6 +15,7 @@ const { aggregateLimits, normalizeLimitProvider } = require('../../limits/core')
 const { abortError, runWithProbeDeadline } = require('../../probeDeadline');
 const { claudeWebAccountMetadata, normalizeClaudeManagedAccounts } = require('./webAccounts');
 const { hashKey } = require('../../hashKey');
+const { localQuotaAccountKey, readLocalQuota } = require('./localQuota');
 const { listRunningWslDistros } = require('../../wslUsage');
 const { CLAUDE_PROBE_ARGS, prepareClaudeProbeDir } = require('./probe');
 const {
@@ -1365,6 +1366,16 @@ async function refreshClaudeCredentials(currentCredentials, deps = {}, options =
 // The single-credential probe remains the save-time validator. Runtime fans out
 // the saved Web sessions alongside the automatic OAuth/CLI lane.
 async function fetchClaudeAccountsLimits(options = {}, deps = {}) {
+  // Select the local lane before touching Web account resolution or OAuth/CLI.
+  if (options.claudeLocalQuotaEnabled === true) {
+    const row = await fetchClaudeLocalQuota(options, deps);
+    const scope = options.limitRefreshScope;
+    if (scope?.accountId || scope?.managedAccountId
+      || (scope?.accountKey && scope.accountKey !== row.accountKey)
+      || (scope?.accountEmail && scope.accountEmail !== row.accountEmail)
+      || (scope?.accountName && scope.accountName !== row.accountName)) return [];
+    return row;
+  }
   options = { ...options, claudeManagedAccounts: mergedOwnerAccounts(options, 'claude', options.claudeManagedAccounts || []) };
   if (deps.probe === true) return fetchClaudeLimits(options, deps);
   const accounts = normalizeClaudeManagedAccounts(options.claudeManagedAccounts).filter((account) => account.enabled);
@@ -1492,7 +1503,22 @@ async function fetchClaudeAccountsLimits(options = {}, deps = {}) {
   }), ...removals];
 }
 
+async function fetchClaudeLocalQuota(options, deps) {
+  const metadata = { source: 'local', accountKey: localQuotaAccountKey(options) };
+  if ((deps.platform || process.platform) !== 'darwin') {
+    return normalizeLimitProvider({ provider: 'claude', ...metadata, status: 'unavailable' });
+  }
+  if (deps.signal?.aborted) throw abortError(deps.signal);
+  const result = await readLocalQuota(deps.homeDir || os.homedir(), (deps.now || Date.now)());
+  if (deps.signal?.aborted) throw abortError(deps.signal);
+  if (result.status !== 'ok' || !result.reading) {
+    return normalizeLimitProvider({ provider: 'claude', ...metadata, status: result.status });
+  }
+  return mapClaudeUsageToProvider(result.reading.windows, { ...metadata, updatedAt: result.reading.updatedAt });
+}
+
 async function fetchClaudeLimits(options = {}, deps = {}) {
+  if (options.claudeLocalQuotaEnabled === true) return fetchClaudeLocalQuota(options, deps);
   const nowMs = (deps.now || Date.now)();
   const platform = deps.platform || process.platform;
   const webCookie = claudeWebCookie(deps.env || process.env, options);

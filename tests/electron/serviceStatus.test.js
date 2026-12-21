@@ -642,7 +642,7 @@ test('service status client makes no request when providerIds is empty', async (
 test('the status probe takes the runtime transport', () => {
   const main = fs.readFileSync(path.join(ROOT, 'src', 'electron', 'main.js'), 'utf8');
 
-  assert.match(main, /createServiceStatusClient\(\{\s*fetchImpl: electronLimitsFetch\(\)\s*\}\)/);
+  assert.match(main, /createServiceStatusClient\(\{\s*fetchImpl: electronLimitsFetch\(\),\s*isProviderEnabled:/);
 });
 
 

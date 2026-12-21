@@ -490,6 +490,7 @@ async function fetchBodyWithTimeout(fetchImpl, url, timeoutMs, format) {
 function createServiceStatusClient(options = {}) {
   const providers = options.providers || SERVICE_STATUS_PROVIDERS;
   const fetchImpl = options.fetchImpl || globalThis.fetch;
+  const isProviderEnabled = options.isProviderEnabled || (() => true);
   const cacheMs = Number(options.cacheMs || DEFAULT_CACHE_MS);
   const errorCacheMs = Number(options.errorCacheMs || DEFAULT_ERROR_CACHE_MS);
   const timeoutMs = Number(options.timeoutMs || DEFAULT_TIMEOUT_MS);
@@ -498,9 +499,8 @@ function createServiceStatusClient(options = {}) {
   let cacheUntil = 0;
 
   async function getServiceStatus({ force = false, providerIds = null } = {}) {
-    const wanted = Array.isArray(providerIds)
-      ? providers.filter((provider) => providerIds.includes(provider.id))
-      : providers;
+    const wanted = providers.filter((provider) => isProviderEnabled(provider.id)
+      && (!Array.isArray(providerIds) || providerIds.includes(provider.id)));
     const key = wanted.map((provider) => provider.id).slice().sort().join(',');
     const currentTime = Number(now());
     if (!force && cache && cache.key === key && currentTime < cacheUntil) return cache;

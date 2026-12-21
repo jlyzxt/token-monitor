@@ -11,6 +11,7 @@ const { normalizeSyncUploadIntervalMs } = require('../shared/syncUploadInterval'
 const { normalizeCustomScanPaths } = require('../shared/customScanPaths');
 const { limitProviderSettingKeys } = require('../shared/limits/accounts');
 const { normalizeCursorAccountIds } = require('../shared/providers/cursor/account');
+const { normalizeClaudeLocalQuotaAccountKey } = require('../shared/providers/claude/localQuota');
 const { normalizeAntigravityQuotaSource } = require('../shared/providers/antigravity/quotaSource');
 const { limitsAccountConfig } = require('./limits/accountSettings');
 const { networkProxySource } = require('./networkProxy');
@@ -72,6 +73,8 @@ const LIMITS_RECONFIGURE_KEYS = Object.freeze([
   'cursorManualAccountIds',
   'opencodeLocalLimitsEnabled',
   'claudeCliFallbackEnabled',
+  'claudeLocalQuotaEnabled',
+  'claudeLocalQuotaAccountKey',
   'antigravityQuotaSource'
 ]);
 const SINK_STRUCTURAL_KEYS = Object.freeze(['syncUploadIntervalMs']);
@@ -153,6 +156,8 @@ function limitsConfigFromSettings(settings = {}, context = {}) {
     limitsRefreshMs: normalizeLimitsRefreshMs(settings.limitsRefreshMs),
     claudePrepaidBalanceEnabled: settings.claudePrepaidBalanceEnabled !== false,
     claudeCliFallbackEnabled: settings.claudeCliFallbackEnabled !== false,
+    claudeLocalQuotaEnabled: settings.claudeLocalQuotaEnabled === true,
+    claudeLocalQuotaAccountKey: normalizeClaudeLocalQuotaAccountKey(settings.claudeLocalQuotaAccountKey),
     antigravityQuotaSource: normalizeAntigravityQuotaSource(settings.antigravityQuotaSource),
     opencodeLocalLimitsEnabled: settings.opencodeLocalLimitsEnabled === true,
     opencodeAmbientEnabled: settings.opencodeAmbientEnabled !== false,
