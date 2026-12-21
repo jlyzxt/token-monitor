@@ -519,6 +519,7 @@ test('an active signed Windows download defers checks until its installer has be
   let providerChecks = 0;
   const state = { installPhase: 'downloading' };
   const context = {
+    ccguardLocalBuild: false,
     updateInstallQuit: { isOutstanding: () => false },
     appUpdateInstallerChecking: false,
     verifyPendingWindowsInstaller: async () => {},
@@ -543,6 +544,15 @@ test('an active signed Windows download defers checks until its installer has be
   context.appUpdateNativeBusy = false;
   await check({ bypassCooldown: true });
   assert.equal(providerChecks, 1);
+});
+
+test('the local CCGuard build cannot enter the official updater', async () => {
+  const disabledState = {};
+  const context = { ccguardLocalBuild: true, deriveAppUpdateState: () => disabledState };
+  for (const name of ['runAppUpdateCheck', 'downloadAndPrepareAppUpdate', 'installDownloadedAppUpdate']) {
+    const update = vm.runInNewContext(`${functionSource(`async function ${name}(`)}\n${name}`, context);
+    assert.equal(await update({ force: true, bypassCooldown: true }), disabledState);
+  }
 });
 
 test('all three terminal failures ask the same question the same way', () => {

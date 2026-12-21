@@ -7,6 +7,14 @@ const path = require('node:path');
 const { contentSecurityPolicyForRequest } = require('./contentSecurityPolicy');
 const { initializeHubProfiles, prepareHubProfilePatch } = require('./hubProfiles');
 const { app, BaseWindow, BrowserWindow, WebContentsView, clipboard, dialog, globalShortcut, ipcMain, nativeImage, nativeTheme, net, Notification, powerMonitor, protocol, screen, session, shell, systemPreferences, webContents } = require('electron');
+const ccguardLocalBuild = app.isPackaged && process.platform === 'darwin'
+  && fs.existsSync(path.join(process.resourcesPath, 'token-monitor-ccguard-local.json'));
+const ccguardProfile = ccguardLocalBuild
+  ? path.join(os.homedir(), 'Library', 'Application Support', 'Token Monitor CCGuard') : '';
+if (ccguardProfile) {
+  process.env.TOKEN_MONITOR_SHARED_DIR = ccguardProfile;
+  process.env.TOKSCALE_CONFIG_DIR = path.join(ccguardProfile, 'tokscale');
+}
 // The renderer's 8 MiB semi-space keeps the long-lived widget lean.
 const RENDERER_JS_FLAGS = '--max-semi-space-size=8 --expose-gc';
 const existingJsFlags = app.commandLine.getSwitchValue('js-flags').trim();
@@ -511,7 +519,7 @@ const { createDefaultSettings, resettableSettingsDefaults, defaultLimitProviderO
 
 if (!app.isPackaged) loadDotEnv();
 
-const APP_NAME = 'Token Monitor';
+const APP_NAME = ccguardLocalBuild ? 'Token Monitor CCGuard' : 'Token Monitor';
 const APP_ICON_PATH = path.join(__dirname, '..', '..', 'assets', 'icon.png');
 const WINDOWS_APP_ICON_PATH = path.join(__dirname, '..', '..', 'assets', 'icon-win.png');
 
@@ -576,12 +584,20 @@ const diagnosticJournal = createDiagnosticJournal();
 const recoverMacWidgetLaunchServicesRegistration = createMacWidgetLaunchServicesRecovery();
 
 app.setName(APP_NAME);
+if (ccguardProfile) {
+  fs.mkdirSync(ccguardProfile, { recursive: true, mode: 0o700 });
+  app.setPath('userData', ccguardProfile);
+  app.setPath('sessionData', ccguardProfile);
+}
 if (process.platform === 'win32') app.setAppUserModelId('com.javis.tokenmonitor');
 const gotLock = app.requestSingleInstanceLock();
 if (!gotLock) app.exit(0);
 
 function defaultSettings() {
-  return createDefaultSettings({ env: process.env, platform: process.platform, getDefaultDeviceId: defaultDeviceId });
+  const defaults = createDefaultSettings({ env: process.env, platform: process.platform, getDefaultDeviceId: defaultDeviceId });
+  return ccguardLocalBuild
+    ? { ...defaults, automaticAppUpdates: false, claudeLocalQuotaEnabled: true, claudeCliFallbackEnabled: false }
+    : defaults;
 }
 
 function syncUploadIntervalMs() {
@@ -6389,7 +6405,7 @@ async function checkAppUpdateProvider() {
 }
 
 function deriveAppUpdateState() {
-  const block = settings?.appUpdate || {};
+  const block = ccguardLocalBuild ? {} : settings?.appUpdate || {};
   const currentVersion = app.getVersion();
   const latest = latestForCurrentVersion(block.lastKnownLatest || null, currentVersion);
   const dismissedVersion = block.dismissedVersion || null;
@@ -6413,7 +6429,7 @@ function deriveAppUpdateState() {
     checking: appUpdateCheckInFlight,
     lastError: appUpdateLastError?.message || null,
     lastErrorKind: appUpdateLastError?.kind || null,
-    installSupported: installSupport.supported,
+    installSupported: !ccguardLocalBuild && installSupport.supported,
     installSupportReason: installSupport.reason,
     installPhase: appUpdateNativeState.phase,
     installProgress: appUpdateNativeState.progress,
@@ -6455,6 +6471,7 @@ function sendAppUpdatePush() {
 }
 
 async function runAppUpdateCheck({ force = false, bypassCooldown = false } = {}) {
+  if (ccguardLocalBuild) return deriveAppUpdateState();
   // An outstanding install owns the updater until the guard is idle again.
   // electron-updater reports a failed check by emitting on the same global 'error'
   // event an install failure arrives on -- checkForUpdates() emits there and
@@ -6557,6 +6574,7 @@ function maybeRunBackgroundUpdateCheck() {
 }
 
 function scheduleStartupAppUpdateCheck() {
+  if (ccguardLocalBuild) return;
   const timer = setTimeout(() => {
     runAppUpdateCheck({ bypassCooldown: true }).catch(() => {});
   }, APP_UPDATE_STARTUP_DELAY_MS);
@@ -6564,6 +6582,7 @@ function scheduleStartupAppUpdateCheck() {
 }
 
 function startAppUpdateBackgroundChecks() {
+  if (ccguardLocalBuild) return;
   if (appUpdateBackgroundTimer) return;
   appUpdateBackgroundTimer = setInterval(maybeRunBackgroundUpdateCheck, APP_UPDATE_POLL_INTERVAL_MS);
   appUpdateBackgroundTimer.unref?.();
@@ -6585,6 +6604,7 @@ function dismissAppUpdateVersion(version) {
 }
 
 async function downloadAndPrepareAppUpdate() {
+  if (ccguardLocalBuild) return deriveAppUpdateState();
   const support = appUpdateInstallSupport({ isPackaged: app.isPackaged, platform: process.platform, env: process.env });
   if (!support.supported) {
     setNativeAppUpdateState({ phase: 'error', error: support.reason || 'unsupported-platform', progress: null });
@@ -6639,6 +6659,7 @@ async function downloadAndPrepareAppUpdate() {
 }
 
 async function installDownloadedAppUpdate() {
+  if (ccguardLocalBuild) return deriveAppUpdateState();
   // The other half of the same rule. Refusing new operations during the install
   // only holds the boundary if nothing was already running when it started, and a
   // check begun a moment earlier would still be reporting on the shared event.
