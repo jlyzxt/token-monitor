@@ -1,7 +1,8 @@
 'use strict';
 
-const { aggregateLimits, projectLimitPlanLabels } = require('../../shared/limits/core');
+const { aggregateLimits, isProviderStale, normalizeLimitsSummary, projectLimitPlanLabels } = require('../../shared/limits/core');
 const { DEFAULT_STALE_AFTER_MS } = require('../../shared/syncUploadInterval');
+const { HUB_QUOTA_PROVIDERS, hubQuotaTargetDeviceId, isHubQuotaSourceActive } = require('../../shared/limits/hubQuotaSource');
 const { normalizeAntigravityQuotaSource, antigravityQuotaSourceAllows } = require('../../shared/providers/antigravity/quotaSource');
 
 const OPENCODE_COMPONENT_PROVENANCE_DETAIL = 'managed';
@@ -107,9 +108,128 @@ function hidesLocalAntigravityReading(provider, options) {
     && isLocalDeviceProvider(provider, options);
 }
 
+function hidesLocalHubOnlyReading(provider, options) {
+  const providerId = normalizeEnumId(provider?.provider);
+  return HUB_QUOTA_PROVIDERS.includes(providerId)
+    && isHubQuotaSourceActive(options, providerId, options.platform)
+    && isLocalDeviceProvider(provider, options);
+}
+
+function hubQuotaStatusRow(providerId, { status, stale = false, hubQuotaState, deviceId = '', updatedAt = null }) {
+  return {
+    provider: providerId,
+    accountKey: '',
+    accountLabel: '',
+    planLabel: '',
+    accountName: '',
+    accountEmail: '',
+    workspaceKind: '',
+    status,
+    source: '',
+    sourceDetail: '',
+    sourceDeviceId: deviceId,
+    stale,
+    updatedAt,
+    windows: [],
+    balanceUsd: null,
+    balance: null,
+    resetCredits: null,
+    region: '',
+    hubQuotaOnly: true,
+    hubQuotaState,
+    hubQuotaDeviceId: deviceId
+  };
+}
+
+function isHubQuotaUsableRow(row) {
+  return row.status !== 'disabled'
+    && row.status !== 'notConfigured'
+    && ((Array.isArray(row.windows) && row.windows.length > 0)
+      || (row.balanceUsd !== null && row.balanceUsd !== undefined)
+      || (row.balance !== null && row.balance !== undefined));
+}
+
+function projectHubOnlyProvider(stats, providerId, options, nowMs, staleAfterMs) {
+  const targetDeviceId = hubQuotaTargetDeviceId(options, providerId, options.platform);
+  const hubUrl = options.hubUrl === undefined ? undefined : String(options.hubUrl || '').trim();
+  const hubConnected = options.hubConnected !== false && (hubUrl === undefined || Boolean(hubUrl));
+
+  if (!targetDeviceId) {
+    return [hubQuotaStatusRow(providerId, {
+      status: hubConnected ? 'notConfigured' : 'unavailable',
+      hubQuotaState: hubConnected ? 'unselected' : 'disconnected',
+      deviceId: ''
+    })];
+  }
+
+  const devices = Array.isArray(stats?.devices) ? stats.devices : [];
+  const targetDevice = devices.find((device) => normalizeDeviceId(device?.deviceId) === targetDeviceId) || null;
+
+  if (targetDevice) {
+    const summary = normalizeLimitsSummary(targetDevice.limits);
+    const singleDevice = {
+      ...targetDevice,
+      limits: {
+        ...summary,
+        providers: summary.providers.filter((provider) => provider.provider === providerId)
+      }
+    };
+    const aggregated = aggregateLimits([singleDevice], staleAfterMs, nowMs).providers
+      .filter((provider) => provider.provider === providerId && isHubQuotaUsableRow(provider));
+    if (aggregated.length > 0) {
+      return aggregated.map((row) => {
+        const observedAtMs = Date.parse(row.updatedAt || '');
+        const missingObservedAt = !Number.isFinite(observedAtMs);
+        const stale = !hubConnected
+          || missingObservedAt
+          || row.stale === true
+          || isProviderStale(row, summary, targetDevice, staleAfterMs, nowMs);
+        const hubQuotaState = !hubConnected
+          ? 'disconnected'
+          : (stale ? 'expired' : (row.status === 'ok' ? 'ok' : 'noData'));
+        return {
+          ...row,
+          sourceDeviceId: targetDeviceId,
+          stale,
+          hubQuotaOnly: true,
+          hubQuotaDeviceId: targetDeviceId,
+          hubQuotaState
+        };
+      });
+    }
+  }
+
+  if (!hubConnected) {
+    return [hubQuotaStatusRow(providerId, {
+      status: 'unavailable',
+      hubQuotaState: 'disconnected',
+      deviceId: targetDeviceId
+    })];
+  }
+  if (!targetDevice) {
+    return [hubQuotaStatusRow(providerId, {
+      status: 'noSyncedData',
+      hubQuotaState: 'deviceMissing',
+      deviceId: targetDeviceId
+    })];
+  }
+  const deviceStale = targetDevice.stale === true;
+  return [hubQuotaStatusRow(providerId, {
+    status: 'noSyncedData',
+    stale: deviceStale,
+    hubQuotaState: deviceStale ? 'expired' : 'noData',
+    deviceId: targetDeviceId
+  })];
+}
+
 function projectProviders(providers, options, changedProviders) {
   let changed = false;
   const visible = providers.flatMap((provider) => {
+    if (hidesLocalHubOnlyReading(provider, options)) {
+      changed = true;
+      changedProviders?.add(normalizeEnumId(provider?.provider));
+      return [];
+    }
     if (hidesLocalAntigravityReading(provider, options)) {
       changed = true;
       changedProviders?.add('antigravity');
@@ -173,7 +293,27 @@ function projectAggregateProviders(stats, options = {}) {
 }
 
 function projectQuotaSources(stats, options) {
-  if (!Array.isArray(stats?.devices)) return projectAggregateProviders(stats, options);
+  const activeHubProviders = HUB_QUOTA_PROVIDERS.filter((providerId) => (
+    isHubQuotaSourceActive(options, providerId, options.platform)
+  ));
+  if (!Array.isArray(stats?.devices)) {
+    const base = projectAggregateProviders(stats, options);
+    if (activeHubProviders.length === 0) return base;
+    const nowMs = projectionNowMs(stats, options);
+    const staleAfterMs = projectionStaleAfterMs(stats);
+    let providers = Array.isArray(base?.limits?.providers) ? base.limits.providers : [];
+    for (const providerId of activeHubProviders) {
+      const hubRows = projectHubOnlyProvider(stats, providerId, options, nowMs, staleAfterMs);
+      providers = replaceProviders(providers, hubRows, providerId);
+    }
+    return {
+      ...(base || {}),
+      limits: {
+        ...(base?.limits || {}),
+        providers
+      }
+    };
+  }
 
   const changedProviders = new Set();
   const visibleDevices = stats.devices.map(device => projectDeviceForDisplay(device, options, changedProviders));
@@ -181,21 +321,34 @@ function projectQuotaSources(stats, options) {
   if (stats.limits?.providers?.some(provider => hidesLocalAntigravityReading(provider, options))) {
     changedProviders.add('antigravity');
   }
-  if (changedProviders.size === 0) return stats;
+  for (const providerId of activeHubProviders) {
+    if (stats.limits?.providers?.some(provider => hidesLocalHubOnlyReading(provider, options) && normalizeEnumId(provider?.provider) === providerId)) {
+      changedProviders.add(providerId);
+    }
+  }
+  if (changedProviders.size === 0 && activeHubProviders.length === 0) return stats;
 
-  const limits = aggregateLimits(
-    visibleDevices,
-    projectionStaleAfterMs(stats),
-    projectionNowMs(stats, options)
-  );
+  const nowMs = projectionNowMs(stats, options);
+  const staleAfterMs = projectionStaleAfterMs(stats);
   let providers = stats?.limits?.providers;
-  for (const providerId of changedProviders) providers = replaceProviders(providers, limits.providers, providerId);
+  let updatedAt = stats?.limits?.updatedAt;
+
+  const nonHubChanged = [...changedProviders].filter((providerId) => !activeHubProviders.includes(providerId));
+  if (nonHubChanged.length > 0) {
+    const limits = aggregateLimits(visibleDevices, staleAfterMs, nowMs);
+    updatedAt = limits.updatedAt;
+    for (const providerId of nonHubChanged) providers = replaceProviders(providers, limits.providers, providerId);
+  }
+  for (const providerId of activeHubProviders) {
+    const hubRows = projectHubOnlyProvider(stats, providerId, options, nowMs, staleAfterMs);
+    providers = replaceProviders(providers, hubRows, providerId);
+  }
   return {
     ...stats,
     devices: visibleDevices,
     limits: {
       ...stats.limits,
-      updatedAt: limits.updatedAt,
+      updatedAt,
       providers
     }
   };

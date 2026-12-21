@@ -204,6 +204,10 @@ function resolveProviderFetch(provider, deps = {}) {
 }
 
 async function probeLimitProvider(provider, options = {}, context = {}, deps = {}) {
+  if ((provider === 'claude' && options.claudeHubQuotaOnly === true)
+    || (provider === 'antigravity' && options.antigravityHubQuotaOnly === true)) {
+    return [];
+  }
   const nowMs = (deps.now || Date.now)();
   const fetcher = providerFetchers(deps)[provider];
   if (!fetcher) return [statusProvider(provider, 'notConfigured', nowIso(nowMs))];

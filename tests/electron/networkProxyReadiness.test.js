@@ -53,6 +53,8 @@ function harness(settings, setProxy, closeAllConnections = async () => {}) {
   const context = vm.createContext({
     ...proxy, createClaudeWebFetch, createElectronLimitsFetch,
     fenceClaudeTransport: require('../../src/shared/providers/claude/localQuota').fenceClaudeTransport,
+    fenceProviderNetworkTransport: require('../../src/shared/limits/hubQuotaSource').fenceProviderNetworkTransport,
+    isHubQuotaSourceActive: require('../../src/shared/limits/hubQuotaSource').isHubQuotaSourceActive,
     createMimoExchangeFetch: (options) => createMimoExchangeFetch({ ...options,
       fetch: async (url) => { sent.push({ kind: 'mimo-request', url, route }); return 'exchanged'; }
     }),

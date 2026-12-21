@@ -121,10 +121,10 @@ test('legacy Claude Settings save uses the fixed credential IPC path', async () 
   let handler;
   let cacheMode = false;
   const fixed = [];
-  Function('ipcMain', 'ACCOUNT_SLOT_PROVIDER_IDS', 'credentialCommands', 'accountSlotService', 'claudeLocalQuotaEnabled', source)(
+  Function('ipcMain', 'ACCOUNT_SLOT_PROVIDER_IDS', 'credentialCommands', 'accountSlotService', 'claudeLocalNetworkBlocked', 'antigravityHubQuotaOnly', source)(
     { handle: (_channel, fn) => { handler = fn; } }, new Set(['claude', 'qoder']),
     { hasRetainedCredential: () => false, saveCredential: (...args) => fixed.push(args) },
-    { add: () => ({ errorCode: 'providerEditorRequired' }) }, () => cacheMode);
+    { add: () => ({ errorCode: 'providerEditorRequired' }) }, () => cacheMode, () => false);
   const values = { claudeWebCookie: 'fixture-cookie', claudeWebOrganizationId: 'fixture-org' };
   await handler(null, 'claude', values);
   cacheMode = true;
@@ -370,6 +370,8 @@ test('fixed-form IPC adds ordinary slots and edits retained credentials in place
   vm.runInNewContext(main.slice(start, main.indexOf('\n  getLimitsHistoryController().register()', start)), {
     ipcMain: { handle: (_channel, handler) => { save = handler; } },
     ACCOUNT_SLOT_PROVIDER_IDS: new Set(['volcengine', 'qoder']),
+    claudeLocalNetworkBlocked: () => false,
+    antigravityHubQuotaOnly: () => false,
     credentialCommands: { hasRetainedCredential: id => id === 'volcengine', saveCredential: () => 'fixed' },
     accountSlotService: { add: () => 'slot' }
   });

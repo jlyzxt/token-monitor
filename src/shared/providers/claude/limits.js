@@ -1366,6 +1366,7 @@ async function refreshClaudeCredentials(currentCredentials, deps = {}, options =
 // The single-credential probe remains the save-time validator. Runtime fans out
 // the saved Web sessions alongside the automatic OAuth/CLI lane.
 async function fetchClaudeAccountsLimits(options = {}, deps = {}) {
+  if (options.claudeHubQuotaOnly === true) return [];
   // Select the local lane before touching Web account resolution or OAuth/CLI.
   if (options.claudeLocalQuotaEnabled === true) {
     const row = await fetchClaudeLocalQuota(options, deps);
@@ -1518,6 +1519,7 @@ async function fetchClaudeLocalQuota(options, deps) {
 }
 
 async function fetchClaudeLimits(options = {}, deps = {}) {
+  if (options.claudeHubQuotaOnly === true) return normalizeLimitProvider({ provider: 'claude', status: 'disabled', windows: [] });
   if (options.claudeLocalQuotaEnabled === true) return fetchClaudeLocalQuota(options, deps);
   const nowMs = (deps.now || Date.now)();
   const platform = deps.platform || process.platform;

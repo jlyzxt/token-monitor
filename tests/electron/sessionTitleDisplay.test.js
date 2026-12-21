@@ -44,6 +44,9 @@ test('main presentation caches restore titles from the same snapshot when re-ena
     settings: {}, ...modelAliases, ...deviceSources, withoutSessionTitles, withoutSessionTitleStats,
     presentationCache: createStatsPresentationCache(), allTimeSessionsCache: createStatsPresentationCache(),
     snapshotLocalDevices: new WeakMap(), syncProvenanceActive: () => false,
+    claudeHubQuotaOnly: () => false, antigravityHubQuotaOnly: () => false,
+    effectiveHubConfig: () => ({ url: '' }), streamConnected: false,
+    process: { platform: 'darwin' },
     projectLimitStatsForDisplay: (value) => value, completeLocalSyncStats: (value) => value
   };
   const presentationStart = source.indexOf('function electronPresentationStats(');
@@ -83,6 +86,10 @@ test('saving the title preference immediately republishes Today and Home data fr
     hubModeGeneration: 1, currentHubStatsIdentity: () => 'local',
     dashboardStatsPushWanted: () => false, mode: 'local', ...modelAliases, ...deviceSources, withoutSessionTitleStats,
     presentationCache: createStatsPresentationCache(), syncProvenanceActive: () => false,
+    claudeHubQuotaOnly: () => false, antigravityHubQuotaOnly: () => false,
+    effectiveHubConfig: () => ({ url: '' }), streamConnected: false,
+    process: { platform: 'darwin' },
+    getLimitsHistoryStore: () => ({ record: noop }),
     projectLimitStatsForDisplay: value => value,
     migrateCodexAdditionalLimits: noop, scheduleMacWidgetSnapshot: noop, captureMacWidgetProducerOwner: noop, pluginRuntime: null,
     repaintDockSurfaces: noop, updateTrayDisplay: noop, fixedRangeReads: { clear: noop },

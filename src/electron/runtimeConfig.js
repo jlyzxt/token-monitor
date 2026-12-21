@@ -12,6 +12,7 @@ const { normalizeCustomScanPaths } = require('../shared/customScanPaths');
 const { limitProviderSettingKeys } = require('../shared/limits/accounts');
 const { normalizeCursorAccountIds } = require('../shared/providers/cursor/account');
 const { normalizeClaudeLocalQuotaAccountKey } = require('../shared/providers/claude/localQuota');
+const { isHubQuotaSourceActive, normalizeHubQuotaDeviceId } = require('../shared/limits/hubQuotaSource');
 const { normalizeAntigravityQuotaSource } = require('../shared/providers/antigravity/quotaSource');
 const { limitsAccountConfig } = require('./limits/accountSettings');
 const { networkProxySource } = require('./networkProxy');
@@ -75,7 +76,11 @@ const LIMITS_RECONFIGURE_KEYS = Object.freeze([
   'claudeCliFallbackEnabled',
   'claudeLocalQuotaEnabled',
   'claudeLocalQuotaAccountKey',
-  'antigravityQuotaSource'
+  'claudeHubQuotaEnabled',
+  'claudeHubQuotaDeviceId',
+  'antigravityQuotaSource',
+  'antigravityHubQuotaEnabled',
+  'antigravityHubQuotaDeviceId'
 ]);
 const SINK_STRUCTURAL_KEYS = Object.freeze(['syncUploadIntervalMs']);
 // Derived from the account declarations: every watched field plus a
@@ -141,6 +146,7 @@ function usageConfigFromSettings(settings = {}, context = {}) {
 
 function limitsConfigFromSettings(settings = {}, context = {}) {
   const env = context.env || process.env;
+  const platform = context.platform || process.platform;
   // The Electron widget uses the WorkBuddy app's local sign-in state. Keep the
   // raw token fallback available to the headless agent, but never let a desktop
   // .env or legacy settings value silently bypass the app-owned session.
@@ -158,7 +164,11 @@ function limitsConfigFromSettings(settings = {}, context = {}) {
     claudeCliFallbackEnabled: settings.claudeCliFallbackEnabled !== false,
     claudeLocalQuotaEnabled: settings.claudeLocalQuotaEnabled === true,
     claudeLocalQuotaAccountKey: normalizeClaudeLocalQuotaAccountKey(settings.claudeLocalQuotaAccountKey),
+    claudeHubQuotaOnly: isHubQuotaSourceActive(settings, 'claude', platform),
+    claudeHubQuotaDeviceId: normalizeHubQuotaDeviceId(settings.claudeHubQuotaDeviceId),
     antigravityQuotaSource: normalizeAntigravityQuotaSource(settings.antigravityQuotaSource),
+    antigravityHubQuotaOnly: isHubQuotaSourceActive(settings, 'antigravity', platform),
+    antigravityHubQuotaDeviceId: normalizeHubQuotaDeviceId(settings.antigravityHubQuotaDeviceId),
     opencodeLocalLimitsEnabled: settings.opencodeLocalLimitsEnabled === true,
     opencodeAmbientEnabled: settings.opencodeAmbientEnabled !== false,
     // Every declared account field: settings lane, declared env fallbacks,

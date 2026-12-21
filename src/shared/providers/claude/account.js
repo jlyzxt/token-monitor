@@ -41,7 +41,7 @@ module.exports = /** @satisfies {import('../../limits/accounts').AccountDeclarat
       clearWithCredential: true
     }
   ],
-  extraSettingKeys: ['claudeCliFallbackEnabled', 'claudeLocalQuotaEnabled', 'claudeLocalQuotaAccountKey'],
+  extraSettingKeys: ['claudeCliFallbackEnabled', 'claudeLocalQuotaEnabled', 'claudeLocalQuotaAccountKey', 'claudeHubQuotaEnabled', 'claudeHubQuotaDeviceId'],
   status: {
     credential: 'claudeWebCookie',
     configuredKey: 'claudeWebCookieConfigured',

@@ -27,6 +27,11 @@ test('Electron presentation applies aliases after limit projection without chang
     // The projection reads its own sync state now rather than the `mode`
     // variable, so the sandbox stands in for the helper instead.
     syncProvenanceActive: () => false,
+    claudeHubQuotaOnly: () => false,
+    antigravityHubQuotaOnly: () => false,
+    effectiveHubConfig: () => ({ url: '' }),
+    streamConnected: false,
+    process: { platform: 'darwin' },
     projectLimitStatsForDisplay: (stats) => stats,
     presentationCache: createStatsPresentationCache()
   });

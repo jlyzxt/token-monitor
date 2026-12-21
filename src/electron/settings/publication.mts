@@ -4,6 +4,7 @@ type Presentation = Pick<ReturnType<typeof createDefaultSettings>,
   | 'currency' | 'language' | 'compactTokenUnits'
   | 'trayMode' | 'trayContent' | 'trayCustomLayout' | 'floatingBubbleCustomLayout' | 'showTrayProviderBadge'
   | 'modelAliases' | 'modelAliasGrouping' | 'opencodeLocalLimitsEnabled' | 'antigravityQuotaSource'
+  | 'claudeHubQuotaEnabled' | 'claudeHubQuotaDeviceId' | 'antigravityHubQuotaEnabled' | 'antigravityHubQuotaDeviceId'
   | 'sessionTitlesEnabled' | 'hubSyncSessionTitles' | 'projectsEnabled'
 >;
 
@@ -29,7 +30,11 @@ export function planSettingsPublication(previous: Presentation, current: Present
     refreshTray: ratesTouched || (current.trayMode === previous.trayMode && trayChanged),
     refreshStats: aliasesChanged || titlesChanged
       || (current.opencodeLocalLimitsEnabled === true) !== (previous.opencodeLocalLimitsEnabled === true)
-      || current.antigravityQuotaSource !== previous.antigravityQuotaSource,
+      || current.antigravityQuotaSource !== previous.antigravityQuotaSource
+      || (current.claudeHubQuotaEnabled === true) !== (previous.claudeHubQuotaEnabled === true)
+      || current.claudeHubQuotaDeviceId !== previous.claudeHubQuotaDeviceId
+      || (current.antigravityHubQuotaEnabled === true) !== (previous.antigravityHubQuotaEnabled === true)
+      || current.antigravityHubQuotaDeviceId !== previous.antigravityHubQuotaDeviceId,
     invalidateDashboardHistory: aliasesChanged,
     clearFixedRanges: titlesChanged || current.hubSyncSessionTitles !== previous.hubSyncSessionTitles
       || current.projectsEnabled !== previous.projectsEnabled

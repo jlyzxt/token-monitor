@@ -2709,7 +2709,8 @@ test('Claude prepaid balance stays off and disabled until Web login is configure
         claudeWebCookieConfigured: false
       }
     },
-    t: (key) => key
+    t: (key) => key,
+    isHubQuotaModeActive: () => false
   };
   const loggedOutContext = { ...context, settings };
   runViewFixture(

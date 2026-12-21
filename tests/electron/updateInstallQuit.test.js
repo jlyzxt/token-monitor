@@ -520,6 +520,7 @@ test('an active signed Windows download defers checks until its installer has be
   const state = { installPhase: 'downloading' };
   const context = {
     ccguardLocalBuild: false,
+    winHubQuotaTestBuild: false,
     updateInstallQuit: { isOutstanding: () => false },
     appUpdateInstallerChecking: false,
     verifyPendingWindowsInstaller: async () => {},
@@ -548,7 +549,16 @@ test('an active signed Windows download defers checks until its installer has be
 
 test('the local CCGuard build cannot enter the official updater', async () => {
   const disabledState = {};
-  const context = { ccguardLocalBuild: true, deriveAppUpdateState: () => disabledState };
+  const context = { ccguardLocalBuild: true, winHubQuotaTestBuild: false, deriveAppUpdateState: () => disabledState };
+  for (const name of ['runAppUpdateCheck', 'downloadAndPrepareAppUpdate', 'installDownloadedAppUpdate']) {
+    const update = vm.runInNewContext(`${functionSource(`async function ${name}(`)}\n${name}`, context);
+    assert.equal(await update({ force: true, bypassCooldown: true }), disabledState);
+  }
+});
+
+test('the Windows Hub quota test build cannot enter the official updater', async () => {
+  const disabledState = {};
+  const context = { ccguardLocalBuild: false, winHubQuotaTestBuild: true, deriveAppUpdateState: () => disabledState };
   for (const name of ['runAppUpdateCheck', 'downloadAndPrepareAppUpdate', 'installDownloadedAppUpdate']) {
     const update = vm.runInNewContext(`${functionSource(`async function ${name}(`)}\n${name}`, context);
     assert.equal(await update({ force: true, bypassCooldown: true }), disabledState);

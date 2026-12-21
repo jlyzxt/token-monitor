@@ -162,6 +162,7 @@ function anonymousRpcRemoval(reading, options, deps) {
 }
 
 async function fetchAntigravityLimits(options = {}, deps = {}) {
+  if (options.antigravityHubQuotaOnly === true) return [];
   if (options.antigravityAccountSlots?.length) options = { ...options, antigravityManagedAccounts: mergedOwnerAccounts(options, 'antigravity', options.antigravityManagedAccounts || []).map(account => ({ ...account, credentials: account.credentials })) };
   const nowMs = (deps.now || Date.now)();
   const probeFn = deps.antigravityProbe || antigravityProbe.probe;

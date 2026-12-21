@@ -15,8 +15,9 @@
  const { document, window, accountShellApi, t, setAccountPanelMessage, renderExternalProviderStatus, commitAccountCredential, refreshStats, localProviderStatuses } = host;
  const editor = { revision: 0, accountId: 'new', open: false };
  const claudeAccountActions = accountShellApi.createBusyGuard();
- const state = {};
- Object.defineProperty(state, 'settings', { get: host.getSettings });
+  const state = {};
+  Object.defineProperty(state, 'settings', { get: host.getSettings });
+  const isHubOnly = () => Boolean(host.isHubQuotaOnly?.());
 function renderClaudeOrganizationChoices(choices, selectedId = state.settings?.claudeWebOrganizationId || '') {
   const select = document.getElementById('claudeWebOrganizationIdInput');
   if (!select) return false;
@@ -139,7 +140,8 @@ function renderClaudeWebAccounts() {
       sourceLabel: account => account.source === 'automatic' ? account.sourceName : t(account.id === 'legacy' && state.settings?.claudeWebLegacyCookieSource === 'env' ? 'settings.limits.sources.env' : 'settings.limits.sources.web'),
       editor: { isOpen: () => Boolean(editor.open), submit: 'claudeCredentialSubmit', nodes: ['claudeOpenBrowser', 'claudeWebOrganizationRow', 'claudeManualPanel'], visibility: 'claudeManualPanel', cancel: () => cancelClaudeWebAccountEdit(true) },
       document, provider: 'claude', label: host.providerLabel || 'Claude',
-      add: () => claudeAccountActions.run('claude', null, () => editClaudeWebAccount()), container, t, bridge: window.tokenMonitor,
+      hideAdd: isHubOnly,
+      add: () => claudeAccountActions.run('claude', null, () => { if (!isHubOnly()) editClaudeWebAccount(); }), container, t, bridge: window.tokenMonitor,
       getContext: host.getAccountContext, preserveScroll: host.preserveScroll,
       edit: editClaudeWebAccount,
       // Login health belongs to the saved Web credential, not merged OAuth quota.

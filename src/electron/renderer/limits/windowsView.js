@@ -860,10 +860,36 @@
   }
 
   function limitProviderFailureLabel(provider) {
+    if (provider?.hubQuotaOnly === true && provider.hubQuotaState && provider.hubQuotaState !== 'ok') {
+      return t(`limits.hubQuota.status.${provider.hubQuotaState}`);
+    }
     return presentationApi.limitProviderFailureLabel(provider, t) ?? limitStatusLabel(provider?.status);
   }
 
+  function formatHubQuotaObservedClock(value) {
+    const parsed = Date.parse(String(value || ''));
+    if (!Number.isFinite(parsed)) return '';
+    const date = new Date(parsed);
+    const hours = String(date.getHours()).padStart(2, '0');
+    const minutes = String(date.getMinutes()).padStart(2, '0');
+    return `${hours}:${minutes}`;
+  }
+
   function limitProviderMeta(provider, provenance = null) {
+    if (provider?.hubQuotaOnly === true) {
+      const sourceDevice = presentationApi.limitProviderHubQuotaSourceText(provider, provenance);
+      const sourceLabel = sourceDevice
+        ? t('limits.hubQuota.sourceLabel', { device: sourceDevice })
+        : t('limits.hubQuota.sourceUnselected');
+      const parts = [sourceLabel];
+      if (provider.updatedAt) {
+        const freshness = presentationApi.limitProviderFreshness(provider);
+        const clock = formatHubQuotaObservedClock(provider.updatedAt);
+        parts.push(freshness.text);
+        if (clock) parts.push(t('limits.hubQuota.observedAt', { time: clock }));
+      }
+      return parts.join(' · ');
+    }
     const sourceDevice = presentationApi.limitProviderMainDeviceLabel(provenance, { showSource: Boolean(settings()?.showLimitSource) });
     // The freshness wording is shared with the edge dock so a row cannot read as
     // stale on one surface and merely old on the other.
@@ -886,6 +912,9 @@
   }
 
   function limitProviderPlan(provider) {
+    if (provider?.hubQuotaOnly === true && provider.hubQuotaState && provider.hubQuotaState !== 'ok') {
+      return limitProviderFailureLabel(provider);
+    }
     if (provider?.status && provider.status !== 'ok' && !provider.stale) return limitProviderFailureLabel(provider);
     const owned = presentationApi.limitProviderPlanValue(provider, { mimoProductLabel });
     // An explicitly empty owner value suppresses legacy account-label fallback.
@@ -1124,10 +1153,14 @@
       // A single Codex account stays clean like every other provider (just the
       // "Updated" line). The email only matters when several accounts share the
       // group, where it's each subrow's title (options.accountTitle) — not here.
-      if (provider.status === 'ok' || provider.stale) metaParts.push(limitProviderMeta(provider, provenance));
+      if (provider?.hubQuotaOnly === true || provider.status === 'ok' || provider.stale) metaParts.push(limitProviderMeta(provider, provenance));
       const metaText = metaParts.filter(Boolean).join(' · ');
-      // A reading synced from another device can only be refreshed there.
-      const refreshControl = metaText && accountRefresh?.available(provider) && !provenance.selectedIsRemote
+      // A reading synced from another device can only be refreshed there; in
+      // Hub-only mode the refresh action pulls from the Hub instead of probing locally.
+      const allowHubRefresh = provider?.hubQuotaOnly === true
+        && provider.hubQuotaState !== 'disconnected'
+        && provider.hubQuotaState !== 'unselected';
+      const refreshControl = metaText && accountRefresh?.available(provider) && (allowHubRefresh || (!provenance.selectedIsRemote && provider?.hubQuotaOnly !== true))
         ? limitRefreshControl(provider, titleText || limitProviders.LIMIT_PROVIDER_LABELS?.[provider.provider] || provider.provider)
         : null;
       if (refreshControl) {

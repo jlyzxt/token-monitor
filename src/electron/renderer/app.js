@@ -5212,6 +5212,11 @@ function renderLimits() {
       state.settings?.showLimitUsed === true,
       state.settings?.showToolIcons !== false,
       state.settings?.claudePrepaidBalanceEnabled !== false,
+      state.settings?.claudeHubQuotaEnabled === true,
+      state.settings?.claudeHubQuotaDeviceId || '',
+      state.settings?.antigravityHubQuotaEnabled === true,
+      state.settings?.antigravityHubQuotaDeviceId || '',
+      state.settings?.hubMode || '',
       state.settings?.codexResetForecastEnabled === true,
       state.settings?.workbuddyQuotaTotalEnabled === true,
       state.settings?.showCodexAdditionalLimits !== false,
@@ -14429,14 +14434,14 @@ function renderLimitProviderCheckboxesNow() {
         accountGroup.classList.add('limit-provider-account-group');
       }
       if (sources.length) connection = limitProviderConnectionDetail(
-        id, sources, isEnabled ? strictLocalProviderStatuses(id).filter(reading => !localClaude || reading.source === 'local') : [],
+        id, sources, isEnabled && !isHubQuotaModeActive(id) ? strictLocalProviderStatuses(id).filter(reading => !localClaude || reading.source === 'local') : [],
         id === 'antigravity' ? previousAntigravityConnection : null
       );
       if (connection && !connection.isConnected) optionsInner.append(connection);
       optionsContainer.append(optionsInner);
       const toggleOptions = () => {
         const opening = state.limitProviderSettingsExpanded !== id;
-        const accountToggle = localClaude ? null : accountGroup?.querySelector(':scope > .settings-group-header');
+        const accountToggle = (localClaude || isHubQuotaModeActive(id)) ? null : accountGroup?.querySelector(':scope > .settings-group-header');
         const accountOpen = accountToggle?.getAttribute('aria-expanded') === 'true';
         if (accountToggle && accountOpen !== opening) accountToggle.click();
         else setLimitProviderSettingsExpanded(opening ? id : '');
@@ -14489,6 +14494,9 @@ function renderLimitProviderCheckboxesNow() {
     if (settingsList) optionsInner.append(settingsList);
     if (id === 'claude' && state.appInfo?.platform === 'darwin') {
       optionsInner.append(claudeLocalQuotaHistorySetting());
+    }
+    if ((id === 'claude' || id === 'antigravity') && isWindowsHubClientUi()) {
+      optionsInner.append(hubQuotaSourceSetting(id));
     }
     if (pluginModule) {
       const authorSettings = pluginLimitSettings?.node(pluginModule);
@@ -14742,12 +14750,16 @@ function limitProviderConnectionDetail(id, sources, readings, existingCard = nul
   let controlsSignature;
   if (id === 'antigravity') {
     const mode = state.settings?.antigravityQuotaSource || 'cli';
+    const hubOnly = state.appInfo?.platform === 'win32'
+      && state.settings?.hubMode === 'client'
+      && state.settings?.antigravityHubQuotaEnabled === true;
+    if (hubOnly) state.antigravityQuotaSourcePending = '';
     if (mode !== 'auto') {
       sources = sources.filter(source => source.id === mode);
       readings = readings.filter(reading => reading.source === mode);
     }
-    extra = antigravityConnectionControls();
-    controlsSignature = JSON.stringify([currentLocale(), mode, state.antigravityQuotaSourcePending]);
+    extra = antigravityConnectionControls(hubOnly);
+    controlsSignature = JSON.stringify([currentLocale(), mode, state.antigravityQuotaSourcePending, hubOnly]);
   }
   const card = window.TokenMonitorConnectionPresentation.createConnectionCard({
     document, t, sources, readings,
@@ -14770,10 +14782,11 @@ function antigravityQuotaSourceNeedsConfirmation(currentValue, nextValue) {
   return nextValue === 'auto' || nextValue === 'oauth';
 }
 
-function antigravityConnectionControls() {
+function antigravityConnectionControls(disabled = false) {
   const select = document.createElement('select');
   select.id = 'antigravityQuotaSourceSelect';
   select.className = 'connection-source-select';
+  select.disabled = Boolean(disabled);
   for (const value of ['cli', 'auto', 'oauth']) {
     const option = document.createElement('option');
     option.value = value;
@@ -14961,8 +14974,13 @@ function limitProviderSettingsRenderSignature(readingDevices) {
       [...enabledLimitProviderSet()].sort(),
       limitProviderOrderApi.orderedLimitProviders(desktopLimitProviders(), settings.limitProviderOrder).map(({ id }) => id),
       settings.deviceId || '',
+      settings.hubMode || '',
       settings.antigravityQuotaSource,
       settings.claudeLocalQuotaAccountKey,
+      settings.claudeHubQuotaEnabled === true,
+      settings.claudeHubQuotaDeviceId || '',
+      settings.antigravityHubQuotaEnabled === true,
+      settings.antigravityHubQuotaDeviceId || '',
       state.appInfo?.platform,
       state.antigravityQuotaSourcePending,
       settingValues,
@@ -14978,6 +14996,96 @@ function limitProviderSettingsRenderSignature(readingDevices) {
     providers: (state.stats?.limits?.providers || []).map(providerSignature),
     devices: (state.stats?.devices || []).map(deviceSignature)
   });
+}
+
+function isWindowsHubClientUi() {
+  return state.appInfo?.platform === 'win32' && state.settings?.hubMode === 'client';
+}
+
+function isHubQuotaModeActive(providerId) {
+  if (!isWindowsHubClientUi()) return false;
+  if (providerId === 'claude') return state.settings?.claudeHubQuotaEnabled === true;
+  if (providerId === 'antigravity') return state.settings?.antigravityHubQuotaEnabled === true;
+  return false;
+}
+
+function hubQuotaSourceSetting(providerId) {
+  const enabledKey = providerId === 'claude' ? 'claudeHubQuotaEnabled' : 'antigravityHubQuotaEnabled';
+  const deviceKey = providerId === 'claude' ? 'claudeHubQuotaDeviceId' : 'antigravityHubQuotaDeviceId';
+  const descKey = providerId === 'claude' ? 'settings.limits.hubQuota.descClaude' : 'settings.limits.hubQuota.descAntigravity';
+  const providerLabel = providerId === 'claude' ? 'Claude' : 'Antigravity';
+  const enabled = state.settings?.[enabledKey] === true;
+  const selectedDeviceId = String(state.settings?.[deviceKey] || '').trim();
+  const localDeviceId = String(state.settings?.deviceId || '').trim();
+
+  const group = document.createElement('div');
+  group.className = 'settings-nested-list hub-quota-source-settings';
+
+  const modeRow = document.createElement('label');
+  modeRow.className = 'settings-item';
+  const modeTitle = document.createElement('span');
+  modeTitle.className = 'settings-item-title';
+  modeTitle.textContent = t('settings.limits.hubQuota.title');
+  const modeSelect = document.createElement('select');
+  modeSelect.id = `${providerId}HubQuotaModeSelect`;
+  for (const [value, labelKey] of [['local', 'settings.limits.hubQuota.local'], ['hub', 'settings.limits.hubQuota.hub']]) {
+    const option = document.createElement('option');
+    option.value = value;
+    option.textContent = t(labelKey);
+    modeSelect.append(option);
+  }
+  modeSelect.value = enabled ? 'hub' : 'local';
+  modeSelect.addEventListener('change', () => {
+    void saveSettings({ [enabledKey]: modeSelect.value === 'hub' });
+  });
+  modeRow.append(modeTitle, modeSelect);
+  group.append(modeRow);
+
+  if (enabled) {
+    const deviceRow = document.createElement('label');
+    deviceRow.className = 'settings-item';
+    const deviceTitle = document.createElement('span');
+    deviceTitle.className = 'settings-item-title';
+    deviceTitle.textContent = t('settings.limits.hubQuota.deviceLabel');
+    const deviceSelect = document.createElement('select');
+    deviceSelect.id = `${providerId}HubQuotaDeviceSelect`;
+    const addOption = (value, text) => {
+      const option = document.createElement('option');
+      option.value = value;
+      option.textContent = text;
+      deviceSelect.append(option);
+    };
+    addOption('', t('settings.limits.hubQuota.devicePlaceholder'));
+    const seen = new Set();
+    for (const device of state.stats?.devices || []) {
+      const id = String(device?.deviceId || '').trim();
+      if (!id || id === localDeviceId || seen.has(id)) continue;
+      seen.add(id);
+      const hasProvider = (device?.limits?.providers || []).some((row) => (
+        row?.provider === providerId
+        && row.status !== 'disabled'
+        && row.status !== 'notConfigured'
+        && ((Array.isArray(row.windows) && row.windows.length > 0) || row.balanceUsd != null || row.balance != null)
+      ));
+      const hostLabel = device?.hostname && device.hostname !== id ? `${device.hostname} (${id})` : id;
+      addOption(id, hasProvider ? hostLabel : t('settings.limits.hubQuota.deviceNoQuota', { device: hostLabel, provider: providerLabel }));
+    }
+    if (selectedDeviceId && !seen.has(selectedDeviceId)) {
+      addOption(selectedDeviceId, t('settings.limits.hubQuota.deviceMissing', { device: selectedDeviceId }));
+    }
+    deviceSelect.value = selectedDeviceId;
+    deviceSelect.addEventListener('change', () => {
+      void saveSettings({ [deviceKey]: deviceSelect.value });
+    });
+    deviceRow.append(deviceTitle, deviceSelect);
+    group.append(deviceRow);
+  }
+
+  const note = document.createElement('div');
+  note.className = 'settings-note';
+  note.textContent = t(descKey);
+  group.append(note);
+  return group;
 }
 
 function claudeLocalQuotaHistorySetting() {
@@ -15039,11 +15147,11 @@ function limitProviderSettingsList(providerId, settings, reusableInputs = null) 
     const existingInput = reusableInputs?.get(inputKey);
     const input = existingInput || document.createElement('input');
     input.type = 'checkbox';
-    const localMode = providerId === 'claude' && state.settings?.claudeLocalQuotaEnabled === true;
+    const localMode = providerId === 'claude' && (state.settings?.claudeLocalQuotaEnabled === true || isHubQuotaModeActive('claude'));
     const isLocalSwitch = setting.key === 'claudeLocalQuotaEnabled';
     const available = (!setting.requiresConfiguredKey || Boolean(state.settings?.[setting.requiresConfiguredKey]))
-      && (!localMode || isLocalSwitch)
-      && (!isLocalSwitch || localMode || state.appInfo?.platform === 'darwin');
+      && (!localMode || (isLocalSwitch && !isHubQuotaModeActive('claude')))
+      && (!isLocalSwitch || state.settings?.claudeLocalQuotaEnabled === true || state.appInfo?.platform === 'darwin');
     const storedValue = state.settings?.[setting.key];
     const defaultValue = setting.defaultValue !== false;
     input.checked = available && (storedValue === undefined ? defaultValue : storedValue !== false);
@@ -19831,7 +19939,7 @@ function createLegacyAccountOwners() {
  owners.cursor = window.TokenMonitorCursorAccountOwner.create({ document, window, providerLabel: LIMIT_PROVIDERS.find(entry => entry.id === 'cursor').label, initial: {cursorAccount: state.cursorAccount, cursorAccountExpanded: state.cursorAccountExpanded}, getSettings: () => state.settings, getAccountContext: () => limitAccountContext('cursor'), preserveScroll: preserveSettingsPanelScroll, localProviderStatuses, applySettings: settings => applyPersistedSettings(settings, state.settingsPushRevision), setAccountGroupExpanded: (...args) => setAccountGroupExpanded(...args), isSettingsSurfaceVisible: (...args) => isSettingsSurfaceVisible(...args), accountShellApi, t: (...args) => t(...args), accountShellErrors, setCursorStatusText: (...args) => setCursorStatusText(...args), setSettingsSectionExpanded: (...args) => setSettingsSectionExpanded(...args), renderSettingsSummaries: (...args) => renderSettingsSummaries(...args), limitProviderPresentationApi, refreshStats: (...args) => refreshStats(...args), setAccountShellError: (...args) => setAccountShellError(...args), accountProfileSaves });
  Object.defineProperty(state, 'cursorAccount', { configurable: true, get: () => owners.cursor.state.cursorAccount, set: value => { owners.cursor.state.cursorAccount = value; } });
  Object.defineProperty(state, 'cursorAccountExpanded', { configurable: true, get: () => owners.cursor.state.cursorAccountExpanded, set: value => { owners.cursor.state.cursorAccountExpanded = value; } });
- owners.antigravity = window.TokenMonitorAntigravityAccountOwner.create({ document, window, providerLabel: LIMIT_PROVIDERS.find(entry => entry.id === 'antigravity').label, initial: {antigravityAccountError: state.antigravityAccountError, antigravitySignInBusy: state.antigravitySignInBusy, antigravityAccountExpanded: state.antigravityAccountExpanded}, getSettings: () => state.settings, getAccountContext: () => limitAccountContext('antigravity'), preserveScroll: preserveSettingsPanelScroll, localProviderStatuses, strictLocalProviderStatuses, applySettings: settings => applyPersistedSettings(settings, state.settingsPushRevision), setAccountGroupExpanded: (...args) => setAccountGroupExpanded(...args), isSettingsSurfaceVisible: (...args) => isSettingsSurfaceVisible(...args), accountShellApi, t: (...args) => t(...args), renderSettingsSummaries: (...args) => renderSettingsSummaries(...args), limitProviderPresentationApi, translatedLimitProviderTag: (...args) => translatedLimitProviderTag(...args), refreshStats: (...args) => refreshStats(...args) });
+ owners.antigravity = window.TokenMonitorAntigravityAccountOwner.create({ document, window, providerLabel: LIMIT_PROVIDERS.find(entry => entry.id === 'antigravity').label, initial: {antigravityAccountError: state.antigravityAccountError, antigravitySignInBusy: state.antigravitySignInBusy, antigravityAccountExpanded: state.antigravityAccountExpanded}, getSettings: () => state.settings, getAccountContext: () => limitAccountContext('antigravity'), isHubQuotaOnly: () => isHubQuotaModeActive('antigravity'), preserveScroll: preserveSettingsPanelScroll, localProviderStatuses, strictLocalProviderStatuses, applySettings: settings => applyPersistedSettings(settings, state.settingsPushRevision), setAccountGroupExpanded: (...args) => setAccountGroupExpanded(...args), isSettingsSurfaceVisible: (...args) => isSettingsSurfaceVisible(...args), accountShellApi, t: (...args) => t(...args), renderSettingsSummaries: (...args) => renderSettingsSummaries(...args), limitProviderPresentationApi, translatedLimitProviderTag: (...args) => translatedLimitProviderTag(...args), refreshStats: (...args) => refreshStats(...args) });
  Object.defineProperty(state, 'antigravityAccountError', { configurable: true, get: () => owners.antigravity.state.antigravityAccountError, set: value => { owners.antigravity.state.antigravityAccountError = value; } });
  Object.defineProperty(state, 'antigravitySignInBusy', { configurable: true, get: () => owners.antigravity.state.antigravitySignInBusy, set: value => { owners.antigravity.state.antigravitySignInBusy = value; } });
  Object.defineProperty(state, 'antigravityAccountExpanded', { configurable: true, get: () => owners.antigravity.state.antigravityAccountExpanded, set: value => { owners.antigravity.state.antigravityAccountExpanded = value; } });
@@ -19848,7 +19956,7 @@ function createLegacyAccountOwners() {
  Object.defineProperty(state, 'workbuddyPendingLoginResult', { configurable: true, get: () => owners.workbuddy.state.workbuddyPendingLoginResult, set: value => { owners.workbuddy.state.workbuddyPendingLoginResult = value; } });
  Object.defineProperty(state, 'workbuddyLoginStatusKey', { configurable: true, get: () => owners.workbuddy.state.workbuddyLoginStatusKey, set: value => { owners.workbuddy.state.workbuddyLoginStatusKey = value; } });
  Object.defineProperty(state, 'workbuddyAccountExpanded', { configurable: true, get: () => owners.workbuddy.state.workbuddyAccountExpanded, set: value => { owners.workbuddy.state.workbuddyAccountExpanded = value; } });
- owners.claude = window.TokenMonitorClaudeAccountOwner.create({ document, window, strictLocalProviderStatuses, providerLabel: LIMIT_PROVIDERS.find(entry => entry.id === 'claude').label, accountShellApi, initial: {}, getSettings: () => state.settings, getAccountContext: () => limitAccountContext('claude'), preserveScroll: preserveSettingsPanelScroll, localProviderStatuses, applySettings: settings => applyPersistedSettings(settings, state.settingsPushRevision), t: (...args) => t(...args), setAccountPanelMessage: (...args) => setAccountPanelMessage(...args), renderExternalProviderStatus: (...args) => renderExternalProviderStatus(...args), commitAccountCredential: (...args) => commitAccountCredential(...args), refreshStats: (...args) => refreshStats(...args), apiKeyAccountStatusText: (...args) => apiKeyAccountStatusText(...args), limitProviderEnabled: (...args) => limitProviderEnabled(...args), currentLocale: (...args) => currentLocale(...args) });
+ owners.claude = window.TokenMonitorClaudeAccountOwner.create({ document, window, strictLocalProviderStatuses, providerLabel: LIMIT_PROVIDERS.find(entry => entry.id === 'claude').label, accountShellApi, initial: {}, getSettings: () => state.settings, getAccountContext: () => limitAccountContext('claude'), isHubQuotaOnly: () => isHubQuotaModeActive('claude'), preserveScroll: preserveSettingsPanelScroll, localProviderStatuses, applySettings: settings => applyPersistedSettings(settings, state.settingsPushRevision), t: (...args) => t(...args), setAccountPanelMessage: (...args) => setAccountPanelMessage(...args), renderExternalProviderStatus: (...args) => renderExternalProviderStatus(...args), commitAccountCredential: (...args) => commitAccountCredential(...args), refreshStats: (...args) => refreshStats(...args), apiKeyAccountStatusText: (...args) => apiKeyAccountStatusText(...args), limitProviderEnabled: (...args) => limitProviderEnabled(...args), currentLocale: (...args) => currentLocale(...args) });
 
  owners.opencode = window.TokenMonitorOpencodeAccountOwner.create({ document, window, providerLabel: LIMIT_PROVIDERS.find(entry => entry.id === 'opencode').label, initial: {opencodeProfileCount: state.opencodeProfileCount}, getSettings: () => state.settings, getAccountContext: () => limitAccountContext('opencode'), preserveScroll: preserveSettingsPanelScroll, localProviderStatuses, applySettings: settings => applyPersistedSettings(settings, state.settingsPushRevision), setAccountGroupExpanded: (...args) => setAccountGroupExpanded(...args), isSettingsSurfaceVisible: (...args) => isSettingsSurfaceVisible(...args), renderAccountShellError: (...args) => renderAccountShellError(...args), accountProfileRequests, accountProfileStatuses, t: (...args) => t(...args), renderSettingsSummaries: (...args) => renderSettingsSummaries(...args), setAccountShellError: (...args) => setAccountShellError(...args), accountShellApi, encodeURIComponent: (...args) => encodeURIComponent(...args), accountProfileSaves });
  Object.defineProperty(state, 'opencodeProfileCount', { configurable: true, get: () => owners.opencode.state.opencodeProfileCount, set: value => { owners.opencode.state.opencodeProfileCount = value; } });

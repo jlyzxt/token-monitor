@@ -15,6 +15,14 @@ if (ccguardProfile) {
   process.env.TOKEN_MONITOR_SHARED_DIR = ccguardProfile;
   process.env.TOKSCALE_CONFIG_DIR = path.join(ccguardProfile, 'tokscale');
 }
+const winHubQuotaTestBuild = app.isPackaged && process.platform === 'win32'
+  && fs.existsSync(path.join(process.resourcesPath, 'token-monitor-win-hub-quota-test.json'));
+const winHubQuotaTestProfile = winHubQuotaTestBuild
+  ? path.join(process.env.APPDATA || path.join(os.homedir(), 'AppData', 'Roaming'), 'Token Monitor Hub Quota Test') : '';
+if (winHubQuotaTestProfile) {
+  process.env.TOKEN_MONITOR_SHARED_DIR = winHubQuotaTestProfile;
+  process.env.TOKSCALE_CONFIG_DIR = path.join(winHubQuotaTestProfile, 'tokscale');
+}
 // The renderer's 8 MiB semi-space keeps the long-lived widget lean.
 const RENDERER_JS_FLAGS = '--max-semi-space-size=8 --expose-gc';
 const existingJsFlags = app.commandLine.getSwitchValue('js-flags').trim();
@@ -44,6 +52,12 @@ const { createClientSourceIpcHandlers } = require('./clientSourceIpc');
 const { detectWslClientsAsync } = require('../shared/wslUsage');
 const { createClaudeWebFetch } = require('./providers/claude/webFetch');
 const { fenceClaudeTransport, isClaudeNetworkUrl, normalizeClaudeLocalQuotaAccountKey } = require('../shared/providers/claude/localQuota');
+const {
+  fenceProviderNetworkTransport,
+  isAntigravityNetworkUrl,
+  isHubQuotaSourceActive,
+  normalizeHubQuotaDeviceId
+} = require('../shared/limits/hubQuotaSource');
 const { createMimoExchangeFetch } = require('./providers/mimo/exchangeFetch');
 
 
@@ -92,8 +106,11 @@ const {
 installSafeStdout();
 const resolveLimitsCliEnv = createLimitsCliEnvironment({ getSettings: () => settings || {} });
 function claudeLocalQuotaEnabled() { return settings?.claudeLocalQuotaEnabled === true; }
+function claudeHubQuotaOnly() { return isHubQuotaSourceActive(settings, 'claude'); }
+function antigravityHubQuotaOnly() { return isHubQuotaSourceActive(settings, 'antigravity'); }
+function claudeLocalNetworkBlocked() { return claudeLocalQuotaEnabled() || claudeHubQuotaOnly(); }
 const electronClaudeWebFetch = fenceClaudeTransport(
-  createClaudeWebFetch(net, claudeWebEnvironmentFetch, () => sessionProxy.ensureReady()), claudeLocalQuotaEnabled
+  createClaudeWebFetch(net, claudeWebEnvironmentFetch, () => sessionProxy.ensureReady()), claudeLocalNetworkBlocked
 );
 const electronWorkbuddyLocalAuth = createWorkbuddyLocalAuth({
   fetch: electronLimitsFetch()
@@ -101,10 +118,13 @@ const electronWorkbuddyLocalAuth = createWorkbuddyLocalAuth({
 // Provider HTTP requests, native transports and quota subprocesses resolve
 // their routes from the desktop settings. Local Antigravity RPC is loopback.
 function electronLimitsFetch() {
-  return fenceClaudeTransport(createElectronLimitsFetch({
+  return fenceProviderNetworkTransport(createElectronLimitsFetch({
     net: { fetch: createProxyReadyFetch(net.fetch.bind(net), () => sessionProxy.ensureReady()) },
     getRoute: networkProxyRoute
-  }), claudeLocalQuotaEnabled);
+  }), {
+    blockClaude: claudeLocalNetworkBlocked,
+    blockAntigravity: antigravityHubQuotaOnly
+  });
 }
 
 // Read per request: the app proxy setting can change after a caller captured
@@ -519,7 +539,11 @@ const { createDefaultSettings, resettableSettingsDefaults, defaultLimitProviderO
 
 if (!app.isPackaged) loadDotEnv();
 
-const APP_NAME = ccguardLocalBuild ? 'Token Monitor CCGuard' : 'Token Monitor';
+const APP_NAME = ccguardLocalBuild
+  ? 'Token Monitor CCGuard'
+  : winHubQuotaTestBuild
+    ? 'Token Monitor Hub Quota Test'
+    : 'Token Monitor';
 const APP_ICON_PATH = path.join(__dirname, '..', '..', 'assets', 'icon.png');
 const WINDOWS_APP_ICON_PATH = path.join(__dirname, '..', '..', 'assets', 'icon-win.png');
 
@@ -574,7 +598,7 @@ let rendererViewState = normalizeInitialRendererViewState();
 // "Unable to check status" on exactly the networks this transport exists for.
 const serviceStatusClient = createServiceStatusClient({
   fetchImpl: electronLimitsFetch(),
-  isProviderEnabled: (id) => id !== 'claude' || !claudeLocalQuotaEnabled()
+  isProviderEnabled: (id) => id !== 'claude' || !claudeLocalNetworkBlocked()
 });
 const codexResetForecastClient = createCodexResetForecastClient({
   fetchImpl: electronLimitsFetch()
@@ -589,15 +613,26 @@ if (ccguardProfile) {
   app.setPath('userData', ccguardProfile);
   app.setPath('sessionData', ccguardProfile);
 }
-if (process.platform === 'win32') app.setAppUserModelId('com.javis.tokenmonitor');
+if (winHubQuotaTestProfile) {
+  fs.mkdirSync(winHubQuotaTestProfile, { recursive: true });
+  app.setPath('userData', winHubQuotaTestProfile);
+  app.setPath('sessionData', winHubQuotaTestProfile);
+}
+if (process.platform === 'win32') {
+  app.setAppUserModelId(winHubQuotaTestBuild ? 'com.javis.tokenmonitor.winhubquotatest' : 'com.javis.tokenmonitor');
+}
 const gotLock = app.requestSingleInstanceLock();
 if (!gotLock) app.exit(0);
 
 function defaultSettings() {
   const defaults = createDefaultSettings({ env: process.env, platform: process.platform, getDefaultDeviceId: defaultDeviceId });
-  return ccguardLocalBuild
-    ? { ...defaults, automaticAppUpdates: false, claudeLocalQuotaEnabled: true, claudeCliFallbackEnabled: false }
-    : defaults;
+  if (ccguardLocalBuild) {
+    return { ...defaults, automaticAppUpdates: false, claudeLocalQuotaEnabled: true, claudeCliFallbackEnabled: false };
+  }
+  if (winHubQuotaTestBuild) {
+    return { ...defaults, automaticAppUpdates: false };
+  }
+  return defaults;
 }
 
 function syncUploadIntervalMs() {
@@ -923,6 +958,16 @@ async function refreshLimitProvider(providerId, account) {
   const provider = String(providerId || '').trim();
   const parsed = parseLimitProviders(provider);
   if (parsed.length !== 1 || parsed[0] !== provider) return { ok: false, reason: 'unavailable', error: 'unknown provider' };
+  if ((provider === 'claude' && claudeHubQuotaOnly()) || (provider === 'antigravity' && antigravityHubQuotaOnly())) {
+    if (!effectiveHubConfig().url) return { ok: false, reason: 'unavailable', error: 'Hub is not configured' };
+    try {
+      const stats = await fetchStats({ force: false });
+      sendPush({ event: 'stats', data: { stats, reason: 'read' } }, { skipExport: true });
+      return { ok: true };
+    } catch (error) {
+      return { ok: false, reason: 'failed', error: error?.message || String(error) };
+    }
+  }
   if (!deviceRuntimeHandle) return { ok: false, reason: 'unavailable', error: 'limits runtime is not ready' };
   const scope = account && typeof account === 'object'
     ? limitAccountRefreshScope(provider, account)
@@ -1926,7 +1971,11 @@ function readSettings() {
     merged.claudeCliFallbackEnabled = parseBoolean(merged.claudeCliFallbackEnabled, true);
     merged.claudeLocalQuotaEnabled = merged.claudeLocalQuotaEnabled === true;
     merged.claudeLocalQuotaAccountKey = normalizeClaudeLocalQuotaAccountKey(merged.claudeLocalQuotaAccountKey);
+    merged.claudeHubQuotaEnabled = merged.claudeHubQuotaEnabled === true;
+    merged.claudeHubQuotaDeviceId = normalizeHubQuotaDeviceId(merged.claudeHubQuotaDeviceId);
     merged.antigravityQuotaSource = normalizeAntigravityQuotaSource(saved.antigravityQuotaSource);
+    merged.antigravityHubQuotaEnabled = merged.antigravityHubQuotaEnabled === true;
+    merged.antigravityHubQuotaDeviceId = normalizeHubQuotaDeviceId(merged.antigravityHubQuotaDeviceId);
     delete merged.antigravityLocalLimitsEnabled;
     merged.codexResetForecastEnabled = parseBoolean(merged.codexResetForecastEnabled, false);
     merged.workbuddyQuotaTotalEnabled = parseBoolean(merged.workbuddyQuotaTotalEnabled, false);
@@ -2591,11 +2640,23 @@ const { projectSessionDeviceSessions, projectSessionDeviceStats } = require('./s
 // Every input besides `stats` belongs in the cache key, or a settings change
 // would keep serving the projection it replaced.
 function electronPresentationStats(stats) {
+  const hubOnlyActive = claudeHubQuotaOnly() || antigravityHubQuotaOnly();
   const limitOptions = {
     localDeviceId: settings?.deviceId,
     syncActive: syncProvenanceActive(),
     opencodeLocalLimitsEnabled: settings?.opencodeLocalLimitsEnabled === true,
-    antigravityQuotaSource: settings?.antigravityQuotaSource
+    antigravityQuotaSource: settings?.antigravityQuotaSource,
+    hubMode: settings?.hubMode,
+    hubUrl: settings?.hubMode === 'client' ? effectiveHubConfig().url : undefined,
+    hubConnected: settings?.hubMode === 'client'
+      ? (typeof isHubQuotaConnected === 'function' ? isHubQuotaConnected() : streamConnected)
+      : true,
+    platform: process.platform,
+    claudeHubQuotaEnabled: settings?.claudeHubQuotaEnabled === true,
+    claudeHubQuotaDeviceId: settings?.claudeHubQuotaDeviceId || '',
+    antigravityHubQuotaEnabled: settings?.antigravityHubQuotaEnabled === true,
+    antigravityHubQuotaDeviceId: settings?.antigravityHubQuotaDeviceId || '',
+    ...(hubOnlyActive ? { nowMs: Math.floor(Date.now() / 15_000) * 15_000 } : {})
   };
   const accountPresentation = settings?.limitAccountPresentation;
   const aliases = settings?.modelAliases;
@@ -2719,12 +2780,48 @@ function currentHubStatsCache() {
   return latestHubStats;
 }
 
+let hubClientReachable = false;
+let hubClientReachableGeneration = null;
+let hubClientReachableIdentity = null;
+
+function setHubClientReachable(reachable, generation = hubModeGeneration, identity = currentHubStatsIdentity('client')) {
+  hubClientReachable = Boolean(reachable);
+  hubClientReachableGeneration = generation;
+  hubClientReachableIdentity = identity;
+}
+
+function clearHubClientReachable() {
+  hubClientReachable = false;
+  hubClientReachableGeneration = null;
+  hubClientReachableIdentity = null;
+}
+
+function isHubQuotaConnected() {
+  if (settings?.hubMode !== 'client') return true;
+  if (!effectiveHubConfig().url) return false;
+  return Boolean(
+    hubClientReachable
+    && hubClientReachableGeneration === hubModeGeneration
+    && hubClientReachableIdentity === currentHubStatsIdentity('client')
+    && currentHubStatsCache()
+  );
+}
+
+function noteHubClientReadFailure(generation, identity) {
+  const wasConnected = isHubQuotaConnected();
+  setHubClientReachable(false, generation, identity);
+  if (wasConnected !== isHubQuotaConnected() && (claudeHubQuotaOnly() || antigravityHubQuotaOnly())) {
+    refreshLimitStatsPresentation();
+  }
+}
+
 function clearLatestHubStatsCache() {
   latestHubStats = null;
   latestHubStatsReceivedAt = null;
   latestHubStatsSource = 'none';
   latestHubStatsGeneration = null;
   latestHubStatsIdentity = null;
+  clearHubClientReachable();
 }
 
 function setLatestHubStatsCache(stats, source, generation, identity) {
@@ -2733,6 +2830,9 @@ function setLatestHubStatsCache(stats, source, generation, identity) {
   latestHubStatsSource = source;
   latestHubStatsGeneration = generation;
   latestHubStatsIdentity = identity;
+  if (source === 'client') {
+    setHubClientReachable(true, generation, identity);
+  }
 }
 
 const diagnosticSnapshotBuilder = createDiagnosticSnapshotBuilder({
@@ -3921,6 +4021,7 @@ function sendPush(payload, options = {}) {
     getSyncContentRuntime().notifyStats(latestStats, { cached: options.cachedHubStats, localOverlay });
     getAccountPresentationSync().notifyStats(latestStats);
     const visibleStats = electronPresentationStats(latestStats);
+    if (typeof noteHubQuotaExpiryState === 'function') noteHubQuotaExpiryState(visibleStats);
     getLimitsHistoryStore().record(currentHubStatsIdentity(), visibleStats.limits);
     limitsHistoryController?.refresh();
     migrateCodexAdditionalLimits(visibleStats);
@@ -4156,8 +4257,20 @@ function recordDiagnosticEvent(event) {
 
 function sendStatus(connected, extra) {
   const previous = streamConnected;
+  const previousHubQuotaConnected = typeof isHubQuotaConnected === 'function' ? isHubQuotaConnected() : previous;
   streamConnected = Boolean(connected);
   streamFailure = streamConnected ? null : ((extra && extra.reason) ? { reason: extra.reason, detail: extra.detail ?? null } : streamFailure);
+  if (settings?.hubMode === 'client') {
+    if (streamConnected) {
+      if (typeof setHubClientReachable === 'function' && currentHubStatsCache()) {
+        setHubClientReachable(true);
+      }
+    } else if (previous) {
+      if (typeof setHubClientReachable === 'function') {
+        setHubClientReachable(false);
+      }
+    }
+  }
   if (mode === 'sync' && settings?.hubMode !== 'icloud') {
     if (streamConnected && !previous) {
       recordDiagnosticEvent({ subsystem: 'stream', code: 'stream-reconnected' });
@@ -4174,6 +4287,10 @@ function sendStatus(connected, extra) {
   // the stream connected again.
   syncStatsPublication.flush();
   sendPush({ event: 'status', data: { connected: streamConnected, mode, ...(extra || {}) } });
+  const nextHubQuotaConnected = typeof isHubQuotaConnected === 'function' ? isHubQuotaConnected() : streamConnected;
+  if (nextHubQuotaConnected !== previousHubQuotaConnected && (claudeHubQuotaOnly() || antigravityHubQuotaOnly())) {
+    refreshLimitStatsPresentation();
+  }
 }
 
 // `options` is forwarded verbatim to the runtime; the quit path passes
@@ -4547,8 +4664,8 @@ function settingsForRenderer() {
     antigravityManagedAccounts: antigravityAccountsForRenderer(),
     workbuddyManagedAccounts: workbuddyAccountsForRenderer(),
     mimoManagedAccounts: mimoAccountsForRenderer(),
-    claudeWebLegacyAccount: claudeLocalQuotaEnabled() ? null : claude.legacyAccount(),
-    claudeWebLoginStatuses: claudeLocalQuotaEnabled() ? {} : claude.loginStatuses(),
+    claudeWebLegacyAccount: claudeLocalNetworkBlocked() ? null : claude.legacyAccount(),
+    claudeWebLoginStatuses: claudeLocalNetworkBlocked() ? {} : claude.loginStatuses(),
     effectiveRates,
     rateCache,
     windowToggleShortcutStatus: currentWindowToggleShortcutStatus()
@@ -5362,11 +5479,54 @@ function sendStatsPresentationToRenderer(options = {}) {
 function refreshLimitStatsPresentation({ dockSynced = false } = {}) {
   if (!latestStats) return;
   const visibleStats = electronPresentationStats(latestStats);
+  if (typeof noteHubQuotaExpiryState === 'function') noteHubQuotaExpiryState(visibleStats);
+  getLimitsHistoryStore().record(currentHubStatsIdentity(), visibleStats.limits);
   migrateCodexAdditionalLimits(visibleStats);
   scheduleMacWidgetSnapshot(visibleStats, captureMacWidgetProducerOwner());
   if (!dockSynced) repaintDockSurfaces();
   updateTrayDisplay();
   sendStatsPresentationToRenderer();
+}
+
+let hubQuotaExpiryTimer = null;
+let lastHubQuotaExpiryKey = '';
+function hubQuotaExpiryKey(stats) {
+  const rows = (stats?.limits?.providers || []).filter((row) => row?.hubQuotaOnly === true);
+  return JSON.stringify(rows.map((row) => [row.provider, row.hubQuotaState, row.stale, row.sourceDeviceId, row.updatedAt]));
+}
+function noteHubQuotaExpiryState(visibleStats) {
+  if (!(claudeHubQuotaOnly() || antigravityHubQuotaOnly())) {
+    lastHubQuotaExpiryKey = '';
+    return;
+  }
+  lastHubQuotaExpiryKey = hubQuotaExpiryKey(visibleStats);
+}
+function checkHubQuotaExpiry() {
+  if (!latestStats || !(claudeHubQuotaOnly() || antigravityHubQuotaOnly())) {
+    lastHubQuotaExpiryKey = '';
+    return false;
+  }
+  const visibleStats = electronPresentationStats(latestStats);
+  const nextKey = hubQuotaExpiryKey(visibleStats);
+  if (nextKey !== lastHubQuotaExpiryKey) {
+    lastHubQuotaExpiryKey = nextKey;
+    refreshLimitStatsPresentation();
+    return true;
+  }
+  return false;
+}
+function startHubQuotaExpiryTimer() {
+  if (hubQuotaExpiryTimer) return;
+  hubQuotaExpiryTimer = setInterval(() => {
+    checkHubQuotaExpiry();
+  }, 60_000);
+  hubQuotaExpiryTimer.unref?.();
+}
+function stopHubQuotaExpiryTimer() {
+  if (!hubQuotaExpiryTimer) return;
+  clearInterval(hubQuotaExpiryTimer);
+  hubQuotaExpiryTimer = null;
+  lastHubQuotaExpiryKey = '';
 }
 
 function publishSettingsChange(publication) {
@@ -5928,6 +6088,7 @@ function stopAll() {
   stopHostStats();
   stopSyncCollector({ skipCloseWatchers: true });
   stopIcloudRuntime();
+  stopHubQuotaExpiryTimer();
   // A collector on the usage worker stops by message, which nothing guarantees
   // the worker handles before the exit below; its tokscale subprocesses would
   // outlive us.
@@ -6218,7 +6379,12 @@ async function fetchStats(options = {}) {
     if (!response.ok) throw new Error(`Hub ${response.status}: ${(await response.text()).slice(0, 200)}`);
     stats = await response.json();
   } catch (error) {
-    if (hubModeRequestIsCurrent(requestGeneration, 'client', requestHubIdentity)) throw error;
+    if (hubModeRequestIsCurrent(requestGeneration, 'client', requestHubIdentity)) {
+      if (typeof noteHubClientReadFailure === 'function') {
+        noteHubClientReadFailure(requestGeneration, requestHubIdentity);
+      }
+      throw error;
+    }
   }
   if (!hubModeRequestIsCurrent(requestGeneration, 'client', requestHubIdentity)) return retryRead();
   // Publishing callers can defer the cache write until their read wins. Keep
@@ -6405,7 +6571,8 @@ async function checkAppUpdateProvider() {
 }
 
 function deriveAppUpdateState() {
-  const block = ccguardLocalBuild ? {} : settings?.appUpdate || {};
+  const updatesDisabled = ccguardLocalBuild || winHubQuotaTestBuild;
+  const block = updatesDisabled ? {} : settings?.appUpdate || {};
   const currentVersion = app.getVersion();
   const latest = latestForCurrentVersion(block.lastKnownLatest || null, currentVersion);
   const dismissedVersion = block.dismissedVersion || null;
@@ -6429,7 +6596,7 @@ function deriveAppUpdateState() {
     checking: appUpdateCheckInFlight,
     lastError: appUpdateLastError?.message || null,
     lastErrorKind: appUpdateLastError?.kind || null,
-    installSupported: !ccguardLocalBuild && installSupport.supported,
+    installSupported: !updatesDisabled && installSupport.supported,
     installSupportReason: installSupport.reason,
     installPhase: appUpdateNativeState.phase,
     installProgress: appUpdateNativeState.progress,
@@ -6471,7 +6638,7 @@ function sendAppUpdatePush() {
 }
 
 async function runAppUpdateCheck({ force = false, bypassCooldown = false } = {}) {
-  if (ccguardLocalBuild) return deriveAppUpdateState();
+  if (ccguardLocalBuild || winHubQuotaTestBuild) return deriveAppUpdateState();
   // An outstanding install owns the updater until the guard is idle again.
   // electron-updater reports a failed check by emitting on the same global 'error'
   // event an install failure arrives on -- checkForUpdates() emits there and
@@ -6574,7 +6741,7 @@ function maybeRunBackgroundUpdateCheck() {
 }
 
 function scheduleStartupAppUpdateCheck() {
-  if (ccguardLocalBuild) return;
+  if (ccguardLocalBuild || winHubQuotaTestBuild) return;
   const timer = setTimeout(() => {
     runAppUpdateCheck({ bypassCooldown: true }).catch(() => {});
   }, APP_UPDATE_STARTUP_DELAY_MS);
@@ -6582,7 +6749,7 @@ function scheduleStartupAppUpdateCheck() {
 }
 
 function startAppUpdateBackgroundChecks() {
-  if (ccguardLocalBuild) return;
+  if (ccguardLocalBuild || winHubQuotaTestBuild) return;
   if (appUpdateBackgroundTimer) return;
   appUpdateBackgroundTimer = setInterval(maybeRunBackgroundUpdateCheck, APP_UPDATE_POLL_INTERVAL_MS);
   appUpdateBackgroundTimer.unref?.();
@@ -6604,7 +6771,7 @@ function dismissAppUpdateVersion(version) {
 }
 
 async function downloadAndPrepareAppUpdate() {
-  if (ccguardLocalBuild) return deriveAppUpdateState();
+  if (ccguardLocalBuild || winHubQuotaTestBuild) return deriveAppUpdateState();
   const support = appUpdateInstallSupport({ isPackaged: app.isPackaged, platform: process.platform, env: process.env });
   if (!support.supported) {
     setNativeAppUpdateState({ phase: 'error', error: support.reason || 'unsupported-platform', progress: null });
@@ -6659,7 +6826,7 @@ async function downloadAndPrepareAppUpdate() {
 }
 
 async function installDownloadedAppUpdate() {
-  if (ccguardLocalBuild) return deriveAppUpdateState();
+  if (ccguardLocalBuild || winHubQuotaTestBuild) return deriveAppUpdateState();
   // The other half of the same rule. Refusing new operations during the install
   // only holds the boundary if nothing was already running when it started, and a
   // check begun a moment earlier would still be reporting on the shared event.
@@ -7682,7 +7849,13 @@ app.whenReady().then(() => {
     }
   });
   for (const operation of ['list', 'add', 'replace', 'rename', 'setEnabled', 'remove', 'move', 'presentation']) {
-    ipcMain.handle(`limits:accountSlots:${operation}`, (_event, ...args) => accountSlotService[operation](...args));
+    ipcMain.handle(`limits:accountSlots:${operation}`, (_event, ...args) => {
+      if ((operation === 'add' || operation === 'replace')
+        && ((args[0] === 'claude' && claudeLocalNetworkBlocked()) || (args[0] === 'antigravity' && antigravityHubQuotaOnly()))) {
+        return { ok: false, errorCode: 'hubQuotaOnly' };
+      }
+      return accountSlotService[operation](...args);
+    });
   }
   // Resolves only once a worker-hosted transform runs with the saved settings:
   // pausing the session archive must not be reported done while the worker can
@@ -7859,7 +8032,11 @@ app.whenReady().then(() => {
       claudeCliFallbackEnabled: parseBoolean(patch.claudeCliFallbackEnabled ?? settings.claudeCliFallbackEnabled, true),
       claudeLocalQuotaEnabled: (patch.claudeLocalQuotaEnabled ?? settings.claudeLocalQuotaEnabled) === true,
       claudeLocalQuotaAccountKey: normalizeClaudeLocalQuotaAccountKey(patch.claudeLocalQuotaAccountKey ?? settings.claudeLocalQuotaAccountKey),
+      claudeHubQuotaEnabled: (patch.claudeHubQuotaEnabled ?? settings.claudeHubQuotaEnabled) === true,
+      claudeHubQuotaDeviceId: normalizeHubQuotaDeviceId(patch.claudeHubQuotaDeviceId ?? settings.claudeHubQuotaDeviceId),
       antigravityQuotaSource: normalizeAntigravityQuotaSource(patch.antigravityQuotaSource ?? settings.antigravityQuotaSource),
+      antigravityHubQuotaEnabled: (patch.antigravityHubQuotaEnabled ?? settings.antigravityHubQuotaEnabled) === true,
+      antigravityHubQuotaDeviceId: normalizeHubQuotaDeviceId(patch.antigravityHubQuotaDeviceId ?? settings.antigravityHubQuotaDeviceId),
       codexResetForecastEnabled: parseBoolean(patch.codexResetForecastEnabled ?? settings.codexResetForecastEnabled, false),
       workbuddyQuotaTotalEnabled: parseBoolean(patch.workbuddyQuotaTotalEnabled ?? settings.workbuddyQuotaTotalEnabled, false),
       showCodexAdditionalLimits: parseBoolean(patch.showCodexAdditionalLimits ?? settings.showCodexAdditionalLimits, true),
@@ -7951,6 +8128,7 @@ app.whenReady().then(() => {
     if (widgetHistorySourceChanged && !runtimeChange.modeStructural) {
       refreshMacWidgetHistorySource();
     }
+    if (antigravityHubQuotaOnly()) cancelAntigravityManagedAccountLogin();
     const limitInvalidations = settingsLimitInvalidationPlan(runtimeChange, limitContext.ensureLimitProvider);
     if (runtimeChange.modeStructural || (receiverPermissionChanged && settings.hubMode === 'host')) {
       for (const { scope, reason, options } of limitInvalidations) {
@@ -8206,6 +8384,7 @@ app.whenReady().then(() => {
     maybeAdoptSharedSubscriptionRevision(stats);
     if (event?.sender?.isDestroyed?.()) return null;
     const visibleStats = electronPresentationStats(stats);
+    if (typeof noteHubQuotaExpiryState === 'function') noteHubQuotaExpiryState(visibleStats);
     const dashboard = Boolean(dashboardWindow && !dashboardWindow.isDestroyed() && event?.sender === dashboardWindow.webContents);
     const copy = stampRendererStats(rendererSnapshots, stats, visibleStats, dashboard);
     if (event?.sender && mainWindow && !mainWindow.isDestroyed() && event.sender === mainWindow.webContents) {
@@ -8393,7 +8572,8 @@ app.whenReady().then(() => {
     return true;
   });
   ipcMain.handle('app:openExternal', (_event, url) => {
-    if (claudeLocalQuotaEnabled() && isClaudeNetworkUrl(url)) return { ok: false, error: 'Claude local quota mode' };
+    if (claudeLocalNetworkBlocked() && isClaudeNetworkUrl(url)) return { ok: false, error: 'Claude network access is disabled' };
+    if (antigravityHubQuotaOnly() && isAntigravityNetworkUrl(url)) return { ok: false, error: 'Antigravity network access is disabled' };
     if (!isAllowedExternalUrl(url)) return { ok: false, error: 'url not in allowlist' };
     return shell.openExternal(url)
       .then(() => ({ ok: true }))
@@ -8406,7 +8586,9 @@ app.whenReady().then(() => {
   ipcMain.handle('workbuddy:cancelLogin', () => workbuddyManagedAccountService?.cancelLogin() || false);
   ipcMain.handle('workbuddy:removeAccount', (_event, id) => workbuddyAccountOperation((service) => service.removeAccount(id)));
   ipcMain.handle('workbuddy:setAccountEnabled', (_event, id, enabled) => workbuddyAccountOperation((service) => service.setAccountEnabled(id, enabled)));
-  ipcMain.handle('antigravity:addAccount', () => addAntigravityManagedAccount());
+  ipcMain.handle('antigravity:addAccount', () => antigravityHubQuotaOnly()
+    ? { ok: false, errorCode: 'hubQuotaOnly', error: 'Antigravity quota is read from Hub' }
+    : addAntigravityManagedAccount());
   ipcMain.handle('antigravity:cancelLogin', () => cancelAntigravityManagedAccountLogin());
   ipcMain.handle('antigravity:setAccountEnabled', (_event, id, enabled) => setAntigravityManagedAccountEnabled(id, enabled));
   ipcMain.handle('antigravity:removeAccount', (_event, id) => removeAntigravityManagedAccount(id));
@@ -8424,18 +8606,20 @@ app.whenReady().then(() => {
   ipcMain.handle('appUpdate:install', () => installDownloadedAppUpdate());
   ipcMain.handle('appUpdate:dismiss', (_event, version) => dismissAppUpdateVersion(version));
   ipcMain.handle('claude:accounts', () => claudeAccountService().accounts());
-  ipcMain.handle('claude:saveWebAccount', (_event, values) => claudeLocalQuotaEnabled()
-    ? { ok: false, saved: false } : claudeAccountService().saveAccount(values));
+  ipcMain.handle('claude:saveWebAccount', (_event, values) => claudeLocalNetworkBlocked()
+    ? { ok: false, saved: false, ...(claudeHubQuotaOnly() ? { errorCode: 'hubQuotaOnly' } : {}) }
+    : claudeAccountService().saveAccount(values));
   ipcMain.handle('claude:removeWebAccount', (_event, id) => claudeAccountService().removeAccount(String(id || '')));
   ipcMain.handle('claude:setAccountEnabled', (_event, id, enabled) => claudeAccountService().setAccountEnabled(String(id || ''), enabled));
   // Claude managed accounts have their own IPC. This form serves the legacy Web lane.
   ipcMain.handle('limits:saveCredential', (_event, providerId, values) => {
-    if (providerId === 'claude' && claudeLocalQuotaEnabled()) return { ok: false, saved: false };
+    if ((providerId === 'claude' && claudeLocalNetworkBlocked())
+      || (providerId === 'antigravity' && antigravityHubQuotaOnly())) return { ok: false, saved: false };
     return providerId !== 'claude' && ACCOUNT_SLOT_PROVIDER_IDS.has(providerId) && !credentialCommands.hasRetainedCredential(providerId)
       ? accountSlotService.add(providerId, values) : credentialCommands.saveCredential(providerId, values);
   });
   getLimitsHistoryController().register();
-  ipcMain.handle('limits:listOrganizationChoices', (_event, providerId) => providerId === 'claude' && claudeLocalQuotaEnabled()
+  ipcMain.handle('limits:listOrganizationChoices', (_event, providerId) => providerId === 'claude' && claudeLocalNetworkBlocked()
     ? { status: 'unavailable', choices: [] } : credentialCommands.listOrganizationChoices(providerId));
   ipcMain.handle('limits:clearCredential', (_event, providerId) => credentialCommands.clearCredential(providerId));
   // Explicit panel refreshes collect only their provider. Save and clear reuse
@@ -8872,6 +9056,7 @@ app.whenReady().then(() => {
   }
   scheduleStartupAppUpdateCheck();
   startAppUpdateBackgroundChecks();
+  startHubQuotaExpiryTimer();
 });
 
 app.on('second-instance', () => {
@@ -8919,6 +9104,7 @@ app.on('before-quit', () => {
   resetMacWidgetReloadThrottle();
   if (rateRefreshTimer) clearInterval(rateRefreshTimer);
   if (appUpdateBackgroundTimer) clearInterval(appUpdateBackgroundTimer);
+  stopHubQuotaExpiryTimer();
   stopTaskbarZOrderKeeper();
   unregisterWindowToggleShortcut();
   dockSessionExpiry.cancel();

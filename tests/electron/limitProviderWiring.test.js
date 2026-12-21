@@ -227,11 +227,11 @@ test('the renderer receives no credential values except the two hub secrets', ()
 
 test('LIMIT_PROVIDER_SETTING_KEYS is exactly this set (drives per-provider refresh scopes)', () => {
   assert.deepEqual(LIMIT_PROVIDER_SETTING_KEYS, {
-    claude: ['claudeWebCookie', 'claudeWebOrganizationId', 'claudeAccountSlots', 'claudeCliFallbackEnabled', 'claudeLocalQuotaEnabled', 'claudeLocalQuotaAccountKey'],
+    claude: ['claudeWebCookie', 'claudeWebOrganizationId', 'claudeAccountSlots', 'claudeCliFallbackEnabled', 'claudeLocalQuotaEnabled', 'claudeLocalQuotaAccountKey', 'claudeHubQuotaEnabled', 'claudeHubQuotaDeviceId'],
     codex: ['codexManagedAccounts'],
     opencode: ['opencodeCookie', 'opencodeProfiles', 'opencodeLocalLimitsEnabled'],
     cursor: ['cursorDisabledAccountIds'],
-    antigravity: ['antigravityAccountSlots', 'antigravityQuotaSource'],
+    antigravity: ['antigravityAccountSlots', 'antigravityQuotaSource', 'antigravityHubQuotaEnabled', 'antigravityHubQuotaDeviceId'],
     cline: ['clineApiKey', 'clineAccountSlots'],
     factory: ['factoryApiKey', 'factoryAccountSlots'],
     kimi: ['kimiApiKey', 'kimiWebAccessToken', 'kimiAccountSlots'],

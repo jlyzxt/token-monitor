@@ -14,7 +14,8 @@
  const { document, window, setAccountGroupExpanded, isSettingsSurfaceVisible, accountShellApi, t, renderSettingsSummaries, refreshStats } = host;
  const state = {antigravityAccountError: host.initial.antigravityAccountError, antigravitySignInBusy: host.initial.antigravitySignInBusy, antigravityAccountExpanded: host.initial.antigravityAccountExpanded};
  Object.defineProperty(state, 'settings', { get: host.getSettings });
- const isCliOnly = () => (state.settings?.antigravityQuotaSource || 'cli') === 'cli';
+  const isHubOnly = () => Boolean(host.isHubQuotaOnly?.());
+  const isCliOnly = () => isHubOnly() || (state.settings?.antigravityQuotaSource || 'cli') === 'cli';
 function setAntigravityAccountExpanded(expanded) {
   setAccountGroupExpanded('antigravity', expanded, 'antigravityAccountExpanded');
 }
@@ -71,7 +72,7 @@ function renderAntigravityStatus() {
   renderSettingsSummaries();
 }
 async function startAntigravityLogin() {
-  if (state.antigravitySignInBusy || isCliOnly()) return;
+  if (state.antigravitySignInBusy || isCliOnly() || isHubOnly()) return;
   state.antigravitySignInBusy = true;
   state.antigravityAccountError = '';
   renderAntigravityStatus();

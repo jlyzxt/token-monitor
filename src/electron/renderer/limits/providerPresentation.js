@@ -276,6 +276,14 @@
   }
 
   function limitProviderStatusLabel(provider = {}) {
+    if (provider?.hubQuotaOnly === true) {
+      const state = String(provider.hubQuotaState || '').trim();
+      if (state === 'disconnected') return { label: 'Hub disconnected', key: 'limits.hubQuota.status.disconnected', tone: 'warn' };
+      if (state === 'expired') return { label: 'Expired', key: 'limits.hubQuota.status.expired', tone: 'stale' };
+      if (state === 'unselected') return { label: 'Select Hub device', key: 'limits.hubQuota.status.unselected', tone: 'setup' };
+      if (state === 'deviceMissing') return { label: 'Source device not on Hub', key: 'limits.hubQuota.status.deviceMissing', tone: 'warn' };
+      if (state === 'noData') return { label: 'No quota data', key: 'limits.hubQuota.status.noData', tone: 'sync' };
+    }
     const status = statusId(provider);
     if (provider.stale) return { label: 'Stale', tone: 'stale' };
     const policy = policies[providerId(provider)];
@@ -395,6 +403,13 @@
   function limitProviderMainDeviceLabel(provenance, options = {}) {
     if (!options.showSource || !provenance?.syncActive || !provenance.selectedIsRemote) return '';
     return provenance.selectedDeviceLabel || '';
+  }
+
+  function limitProviderHubQuotaSourceText(provider, provenance = null) {
+    if (provider?.hubQuotaOnly !== true) return '';
+    const deviceId = String(provider.hubQuotaDeviceId || provider.sourceDeviceId || '').trim();
+    if (!deviceId) return '';
+    return provenance?.selectedDeviceLabel || deviceId;
   }
 
   function pluginLimitCapabilityTags(module) {
@@ -519,6 +534,7 @@
     limitProviderLegacyPlanLabel,
     limitProviderFailureLabel,
     limitProviderMainDeviceLabel,
+    limitProviderHubQuotaSourceText,
     namedApiProfileStatus,
     limitProviderProvenance,
     limitBoundaryText,

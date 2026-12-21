@@ -235,7 +235,11 @@ export function createDefaultSettings({ env, platform, getDefaultDeviceId }: Def
     claudeCliFallbackEnabled: true,
     claudeLocalQuotaEnabled: false,
     claudeLocalQuotaAccountKey: '',
+    claudeHubQuotaEnabled: false,
+    claudeHubQuotaDeviceId: '',
     antigravityQuotaSource: 'cli',
+    antigravityHubQuotaEnabled: false,
+    antigravityHubQuotaDeviceId: '',
     // The key OpenCode stores for itself needs no setup, so tracking it is the
     // default. This turns that off for a machine that is signed in to an account
     // the user does not want reported.

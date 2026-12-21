@@ -295,13 +295,18 @@ function createLimitsRuntime(initialOptions = {}, deps = {}) {
     lane.retryScope = null;
   }
 
+  function isHubOnlyProvider(provider, cfg = config) {
+    return (provider === 'claude' && cfg?.claudeHubQuotaOnly === true)
+      || (provider === 'antigravity' && cfg?.antigravityHubQuotaOnly === true);
+  }
+
   function scheduleRetryTimer(lane) {
     clearRetryTimer(lane);
-    if (!autoRetry || stopped || !enabled || !configuredProviders.has(lane.provider) || !lane.retryScope) return;
+    if (!autoRetry || stopped || !enabled || !configuredProviders.has(lane.provider) || isHubOnlyProvider(lane.provider) || !lane.retryScope) return;
     const delayMs = Math.max(0, lane.retryNotBefore - now());
     lane.retryTimer = setTimer(() => {
       lane.retryTimer = null;
-      if (stopped || !enabled || !configuredProviders.has(lane.provider)) return;
+      if (stopped || !enabled || !configuredProviders.has(lane.provider) || isHubOnlyProvider(lane.provider)) return;
       lane.retryNotBefore = 0;
       void queueScope(cloneValue(lane.retryScope), 'retry');
     }, delayMs);
@@ -413,6 +418,7 @@ function createLimitsRuntime(initialOptions = {}, deps = {}) {
     const providers = [];
     if (enabled && !stopped) {
       for (const provider of configuredProviders) {
+        if (isHubOnlyProvider(provider)) continue;
         const rows = providerRows(provider);
         const hasCliQuota = provider === 'antigravity' && rows.some(row => row.source === 'cli' && row.status === 'ok');
         providers.push(...(hasCliQuota ? rows.filter(row => row.source !== 'rpc') : rows));
@@ -454,7 +460,7 @@ function createLimitsRuntime(initialOptions = {}, deps = {}) {
 
   function canRefreshScheduledScope(scope) {
     const provider = scope.provider;
-    if (!configuredProviders.has(provider)) return false;
+    if (!configuredProviders.has(provider) || isHubOnlyProvider(provider)) return false;
     if (provider === 'muse' || clean(scope.accountKey || scope.accountEmail || scope.accountName)) return true;
     const rows = snapshot.providers.filter(row => row.provider === provider);
     // A cached CLI report can share the snapshot with cached RPC readings
@@ -709,7 +715,7 @@ function createLimitsRuntime(initialOptions = {}, deps = {}) {
   }
 
   function commitRows(lane, dispatch, rawRows, attemptError = null) {
-    if (stopped || runtimeEpoch !== dispatch.runtimeEpoch || !enabled || !configuredProviders.has(lane.provider)) return false;
+    if (stopped || runtimeEpoch !== dispatch.runtimeEpoch || !enabled || !configuredProviders.has(lane.provider) || isHubOnlyProvider(lane.provider)) return false;
     if (lane.epoch !== dispatch.providerEpoch) return false;
     if (dispatch.accountScoped) {
       const currentRevision = lane.accountRevisions.get(dispatch.identityKey) || 0;
@@ -946,6 +952,10 @@ function createLimitsRuntime(initialOptions = {}, deps = {}) {
         ? await deps.resolveConfigSnapshot(cloneValue(intent.scope), cloneValue(config))
         : config;
       const configSnapshot = cloneValue(resolved || config);
+      if (isHubOnlyProvider(lane.provider, configSnapshot) || isHubOnlyProvider(lane.provider)) {
+        finishIntent(intent, { superseded: true, reason: 'hub-only', snapshot: getSnapshot() });
+        return;
+      }
       // The registered device belongs to the runtime's envelope. A fresh
       // credential/settings snapshot may not carry that identity.
       if (deviceId !== undefined) configSnapshot.deviceId = deviceId;
@@ -1018,6 +1028,9 @@ function createLimitsRuntime(initialOptions = {}, deps = {}) {
     const provider = providerId(scope.provider);
     if (!provider || stopped || !enabled || !configuredProviders.has(provider)) {
       return Promise.resolve({ superseded: true, reason: 'disabled' });
+    }
+    if (isHubOnlyProvider(provider)) {
+      return Promise.resolve({ superseded: true, reason: 'hub-only' });
     }
     const lane = laneFor(provider);
     if (bypassesProviderCooldown(reason)) {
@@ -1149,6 +1162,7 @@ function createLimitsRuntime(initialOptions = {}, deps = {}) {
     config = { ...config, ...cloneValue(nextOptions) };
     const claude = lanes.get('claude');
     if (claude && (previousConfig.claudeLocalQuotaEnabled !== config.claudeLocalQuotaEnabled
+      || Boolean(previousConfig.claudeHubQuotaOnly) !== Boolean(config.claudeHubQuotaOnly)
       || (config.claudeLocalQuotaEnabled === true && previousConfig.claudeLocalQuotaAccountKey !== config.claudeLocalQuotaAccountKey))) {
       cancelLane(claude, 'settings-change');
       resetRetryPolicy(claude);
@@ -1157,7 +1171,12 @@ function createLimitsRuntime(initialOptions = {}, deps = {}) {
     }
     const antigravity = lanes.get('antigravity');
     const antigravityMode = normalizeAntigravityQuotaSource(config.antigravityQuotaSource);
-    if (antigravity && normalizeAntigravityQuotaSource(previousConfig.antigravityQuotaSource) !== antigravityMode) {
+    if (antigravity && Boolean(previousConfig.antigravityHubQuotaOnly) !== Boolean(config.antigravityHubQuotaOnly)) {
+      cancelLane(antigravity, 'settings-change');
+      resetRetryPolicy(antigravity);
+      antigravity.identities.clear();
+      antigravity.accountRevisions.clear();
+    } else if (antigravity && normalizeAntigravityQuotaSource(previousConfig.antigravityQuotaSource) !== antigravityMode) {
       // Fence probes started under the previous source policy.
       cancelLane(antigravity, 'settings-change');
       resetRetryPolicy(antigravity);
@@ -1329,6 +1348,7 @@ function createLimitsRuntime(initialOptions = {}, deps = {}) {
 
   for (const row of normalizeLimitsSummary(config.previousLimits || {}).providers) {
     if (!configuredProviders.has(row.provider)) continue;
+    if (isHubOnlyProvider(row.provider)) continue;
     // A startup anchor is not evidence that the cache still exists or belongs to
     // the selected history. In cache mode the first observation comes from disk.
     if (row.provider === 'claude' && (config.claudeLocalQuotaEnabled === true || row.source === 'local')) continue;

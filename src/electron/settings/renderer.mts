@@ -3,6 +3,7 @@ import currency from '../../shared/currency.js';
 import exchange from '../../shared/exchangeRates.js';
 import sync from '../../shared/fixedRangeSync.js';
 import limits from '../../shared/limits/collector.js';
+import hubQuotaSource from '../../shared/limits/hubQuotaSource.js';
 import antigravity from '../../shared/providers/antigravity/oauth.js';
 import dock from '../edgeDock/geometry.js';
 import profiles from '../hubProfiles.js';
@@ -62,9 +63,10 @@ const mainOnly = new Set([
   'pluginSkinRef', 'antigravityLocalAccount', 'archivedClientUsage', ...accounts.rendererOmittedAccountKeys()
 ]);
 
-function localAntigravityAccount(settings: Settings) {
+function localAntigravityAccount(settings: Settings, platform: string) {
   const email = String(settings.antigravityLocalAccount?.accountEmail || '').trim().toLowerCase();
-  if (settings.antigravityQuotaSource !== 'auto' || settings.limitsEnabled === false
+  if (hubQuotaSource.isHubQuotaSourceActive(settings, 'antigravity', platform)
+    || settings.antigravityQuotaSource !== 'auto' || settings.limitsEnabled === false
     || !limits.parseLimitProviders(settings.limitProviders).includes('antigravity') || !email.includes('@')) return null;
   return { provider: 'antigravity', accountEmail: email, accountKey: antigravity.accountKey(email) };
 }
@@ -85,7 +87,7 @@ export function projectRendererSettings(settings: Settings, runtime: RendererCon
   schema ??= accountSchema();
   return {
     ...preferences,
-    antigravityLocalAccount: localAntigravityAccount(settings),
+    antigravityLocalAccount: localAntigravityAccount(settings, runtime.fontContext?.platform || process.platform),
     windowsAppliedBackdrop: runtime.windowsAppliedBackdrop,
     windowsBackdropFallback: runtime.windowsBackdropFallback,
     syncContentStatus: runtime.syncContentStatus,

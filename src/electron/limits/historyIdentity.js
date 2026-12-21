@@ -18,6 +18,7 @@
   }
   function portableHistoryAccount(provider) {
     return !!provider.accountKey
+      && provider.hubQuotaOnly !== true
       && !(provider.provider === 'antigravity' && !provider.accountEmail)
       && !(provider.provider === 'kiro' && provider.source === 'cli' && !provider.accountEmail)
       && !(provider.provider === 'claude' && provider.source === 'cli' && provider.accountKey === CLAUDE_CLI_UNIDENTIFIED_KEY);
@@ -26,13 +27,15 @@
     // A reporting device is provenance, not ownership of a shared allowance.
     // Keep authoritative account/workspace and product variants distinct. A
     // display name alone cannot prove that two devices signed into one account.
+    // Hub-only snapshots stay pinned to the exact source device and Hub scope.
     const anonymous = !portableHistoryAccount(provider);
     return JSON.stringify([
       provider.provider, provider.adapterId || '',
       provider.accountKey || [provider.accountEmail || '', provider.accountName || ''],
       provider.region || '', provider.workspaceKind || '',
       ...(provider.provider === 'muse' ? [provider.source || ''] : []),
-      ...(anonymous ? ['unverified', provider.sourceDeviceId || '', provider.sourceDetail || ''] : [])
+      ...(provider.hubQuotaOnly === true ? ['hub-only', provider.sourceDeviceId || '']
+        : anonymous ? ['unverified', provider.sourceDeviceId || '', provider.sourceDetail || ''] : [])
     ]);
   }
   return { historyAccountKey, historyRowKey, portableHistoryAccount };
