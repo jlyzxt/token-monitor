@@ -1971,7 +1971,7 @@ function readSettings() {
     merged.claudeCliFallbackEnabled = parseBoolean(merged.claudeCliFallbackEnabled, true);
     merged.claudeLocalQuotaEnabled = merged.claudeLocalQuotaEnabled === true;
     merged.claudeLocalQuotaAccountKey = normalizeClaudeLocalQuotaAccountKey(merged.claudeLocalQuotaAccountKey);
-    merged.claudeHubQuotaEnabled = merged.claudeHubQuotaEnabled === true;
+    merged.claudeHubQuotaEnabled = merged.claudeLocalQuotaEnabled ? false : merged.claudeHubQuotaEnabled === true;
     merged.claudeHubQuotaDeviceId = normalizeHubQuotaDeviceId(merged.claudeHubQuotaDeviceId);
     merged.antigravityQuotaSource = normalizeAntigravityQuotaSource(saved.antigravityQuotaSource);
     merged.antigravityHubQuotaEnabled = merged.antigravityHubQuotaEnabled === true;
@@ -2641,6 +2641,10 @@ const { projectSessionDeviceSessions, projectSessionDeviceStats } = require('./s
 // would keep serving the projection it replaced.
 function electronPresentationStats(stats) {
   const hubOnlyActive = claudeHubQuotaOnly() || antigravityHubQuotaOnly();
+  const isClaudeLocal = (row) => row?.provider === 'claude' && row?.source === 'local';
+  const hasClaudeLocal = (Array.isArray(stats?.limits?.providers) && stats.limits.providers.some(isClaudeLocal))
+    || (Array.isArray(stats?.devices) && stats.devices.some((device) => Array.isArray(device?.limits?.providers) && device.limits.providers.some(isClaudeLocal)));
+  const trackClock = hubOnlyActive || settings?.claudeLocalQuotaEnabled === true || hasClaudeLocal;
   const limitOptions = {
     localDeviceId: settings?.deviceId,
     syncActive: syncProvenanceActive(),
@@ -2656,7 +2660,7 @@ function electronPresentationStats(stats) {
     claudeHubQuotaDeviceId: settings?.claudeHubQuotaDeviceId || '',
     antigravityHubQuotaEnabled: settings?.antigravityHubQuotaEnabled === true,
     antigravityHubQuotaDeviceId: settings?.antigravityHubQuotaDeviceId || '',
-    ...(hubOnlyActive ? { nowMs: Math.floor(Date.now() / 15_000) * 15_000 } : {})
+    ...(trackClock ? { nowMs: Math.floor(Date.now() / 15_000) * 15_000 } : {})
   };
   const accountPresentation = settings?.limitAccountPresentation;
   const aliases = settings?.modelAliases;
@@ -8030,9 +8034,13 @@ app.whenReady().then(() => {
       limitsHistoryOpenMode: normalizeHistoryOpenMode(patch.limitsHistoryOpenMode ?? settings.limitsHistoryOpenMode),
       claudePrepaidBalanceEnabled: parseBoolean(patch.claudePrepaidBalanceEnabled ?? settings.claudePrepaidBalanceEnabled, true),
       claudeCliFallbackEnabled: parseBoolean(patch.claudeCliFallbackEnabled ?? settings.claudeCliFallbackEnabled, true),
-      claudeLocalQuotaEnabled: (patch.claudeLocalQuotaEnabled ?? settings.claudeLocalQuotaEnabled) === true,
+      claudeLocalQuotaEnabled: patch.claudeHubQuotaEnabled === true
+        ? false
+        : (patch.claudeLocalQuotaEnabled ?? settings.claudeLocalQuotaEnabled) === true,
       claudeLocalQuotaAccountKey: normalizeClaudeLocalQuotaAccountKey(patch.claudeLocalQuotaAccountKey ?? settings.claudeLocalQuotaAccountKey),
-      claudeHubQuotaEnabled: (patch.claudeHubQuotaEnabled ?? settings.claudeHubQuotaEnabled) === true,
+      claudeHubQuotaEnabled: patch.claudeLocalQuotaEnabled === true
+        ? false
+        : (patch.claudeHubQuotaEnabled ?? settings.claudeHubQuotaEnabled) === true,
       claudeHubQuotaDeviceId: normalizeHubQuotaDeviceId(patch.claudeHubQuotaDeviceId ?? settings.claudeHubQuotaDeviceId),
       antigravityQuotaSource: normalizeAntigravityQuotaSource(patch.antigravityQuotaSource ?? settings.antigravityQuotaSource),
       antigravityHubQuotaEnabled: (patch.antigravityHubQuotaEnabled ?? settings.antigravityHubQuotaEnabled) === true,

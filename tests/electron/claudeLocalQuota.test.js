@@ -6,13 +6,20 @@ const os = require('node:os');
 const path = require('node:path');
 const test = require('node:test');
 const { createLimitsHistoryStore } = require('../../src/electron/limits/historyStore');
+const { projectLimitStatsForDisplay } = require('../../src/electron/limits/statsPresentation');
 const { createServiceStatusClient } = require('../../src/electron/serviceStatus');
 const { classifySettingsChange, limitsConfigFromSettings, usageConfigFromSettings } = require('../../src/electron/runtimeConfig');
 const { aggregateLimits } = require('../../src/shared/limits/core');
 const { collectLimitsOnce, probeLimitProvider } = require('../../src/shared/limits/collector');
 const { createLimitsRuntime } = require('../../src/shared/limits/runtime');
 const { fetchClaudeLimits, mapClaudeUsageToProvider } = require('../../src/shared/providers/claude/limits');
-const { fenceClaudeTransport, readLocalQuota } = require('../../src/shared/providers/claude/localQuota');
+const {
+  SHARED_LOCAL_QUOTA_ACCOUNT_KEY,
+  fenceClaudeTransport,
+  localQuotaAccountKey,
+  readLocalQuota,
+  readWslLocalQuota
+} = require('../../src/shared/providers/claude/localQuota');
 
 const accountKey = 'sha256:' + 'a'.repeat(64);
 const base = new Date(2026, 10, 2, 11, 0).getTime();
@@ -72,15 +79,14 @@ test('native collection, account refresh and form probe use only the private quo
   assert.deepEqual(await probeLimitProvider('claude', { ...options, limitRefreshScope: { accountKey: 'other' } }, {}, deps), []);
 });
 
-test('missing, unsafe, old, future and malformed files fail closed with no credential or CLI fallback', posix, async t => {
+test('missing, unsafe, future and malformed files fail closed with no credential or CLI fallback', posix, async t => {
   const { file, write, deps, homeDir } = fixture(t);
   const state = async () => (await probeLimitProvider('claude', opt, {}, deps))[0].status;
   assert.equal(await state(), 'notConfigured');
   for (const value of [
-    '{', ' '.repeat(4097), { ...cache(), version: 2 }, cache(base - 15 * 60_000), cache(base + 1000),
+    '{', ' '.repeat(4097), { ...cache(), version: 2 }, cache(base + 61_000),
     { ...cache(), windows: { five_hour: { used_percentage: 101, resets_at: null } } },
     { ...cache(), windows: { five_hour: { used_percentage: '5', resets_at: null } } },
-    { ...cache(), windows: { five_hour: { used_percentage: 9, resets_at: base / 1000 } } },
     { ...cache(), windows: { five_hour: { used_percentage: 5 } } }
   ]) {
     write(value);
@@ -95,12 +101,71 @@ test('missing, unsafe, old, future and malformed files fail closed with no crede
   fs.symlinkSync(target, file);
   assert.equal(await state(), 'unavailable');
   fs.unlinkSync(file);
+  // Partial reset: expired five_hour is omitted while active seven_day remains ok.
   write({ ...cache(), windows: { ...cache().windows, five_hour: { used_percentage: 4, resets_at: base / 1000 } } });
-  assert.deepEqual(Object.keys((await readLocalQuota(homeDir, base)).reading.windows), ['seven_day']);
+  const partial = await readLocalQuota(homeDir, base);
+  assert.equal(partial.status, 'ok');
+  assert.deepEqual(Object.keys(partial.reading.windows), ['seven_day']);
+  assert.deepEqual(partial.reading.resetWindowNames, ['five_hour']);
+  assert.equal(partial.reading.allReset, false);
+  // Full reset: all windows past resets_at returns status ok with empty windows and sourceDetail reset.
+  write({ ...cache(), windows: {
+    five_hour: { used_percentage: 85, resets_at: (base - 60_000) / 1000 },
+    seven_day: { used_percentage: 60, resets_at: (base - 10_000) / 1000 }
+  } });
+  const allResetRow = (await probeLimitProvider('claude', opt, {}, deps))[0];
+  assert.equal(allResetRow.status, 'ok');
+  assert.equal(allResetRow.sourceDetail, 'reset');
+  assert.deepEqual(allResetRow.windows, []);
+  // Unsupported platform (e.g. linux) fails closed.
   assert.equal((await probeLimitProvider('claude', opt, {}, { ...deps, platform: 'linux' }))[0].status, 'unavailable');
 });
 
-test('runtime does not seed an old online row, and source switches supersede active probes', posix, async t => {
+test('local quota stays valid across 2h and 24h until window resets, and projects reset windows in display layer', posix, async t => {
+  const { write, deps } = fixture(t);
+  const sevenDayReset = base + 3 * 24 * 60 * 60_000;
+  const fiveHourReset = base + 5 * 60 * 60_000;
+  write({
+    version: 1,
+    observed_at: base / 1000,
+    windows: {
+      five_hour: { used_percentage: 42, resets_at: fiveHourReset / 1000 },
+      seven_day: { used_percentage: 27, resets_at: sevenDayReset / 1000 }
+    }
+  });
+  for (const elapsedMs of [2 * 60 * 60_000, 24 * 60 * 60_000]) {
+    const now = base + elapsedMs;
+    const row = (await probeLimitProvider('claude', opt, {}, { ...deps, now: () => now }))[0];
+    assert.equal(row.status, 'ok');
+    const limits = { updatedAt: new Date(now).toISOString(), refreshMs: 300_000, providers: [row] };
+    const aggregated = aggregateLimits([{ deviceId: 'mac', stale: true, limits }], 60_000, now);
+    assert.equal(aggregated.providers[0].stale, false);
+    assert.equal(aggregated.providers[0].status, 'ok');
+    if (elapsedMs === 2 * 60 * 60_000) {
+      assert.deepEqual(row.windows.map(w => [w.kind, w.usedPercent]), [['session', 42], ['weekly', 27]]);
+    } else {
+      assert.deepEqual(row.windows.map(w => [w.kind, w.usedPercent]), [['weekly', 27]]);
+    }
+  }
+  // Display-layer reset projection hides expired windows without mutating raw percentages to 0.
+  const rawRow = mapClaudeUsageToProvider({
+    five_hour: { utilization: 85, resets_at: new Date(fiveHourReset).toISOString() },
+    seven_day: { utilization: 60, resets_at: new Date(sevenDayReset).toISOString() }
+  }, { source: 'local', accountKey: SHARED_LOCAL_QUOTA_ACCOUNT_KEY, updatedAt: new Date(base).toISOString() });
+  const rawStats = { limits: { updatedAt: new Date(base).toISOString(), providers: [rawRow] } };
+  const partialView = projectLimitStatsForDisplay(rawStats, { nowMs: fiveHourReset + 1000 });
+  const partialClaude = partialView.limits.providers[0];
+  assert.deepEqual(partialClaude.windows.map(w => w.kind), ['weekly']);
+  assert.deepEqual(partialClaude.localResetKinds, ['session']);
+  assert.equal(partialClaude.localAllReset, false);
+  const fullView = projectLimitStatsForDisplay(rawStats, { nowMs: sevenDayReset + 1000 });
+  const fullClaude = fullView.limits.providers[0];
+  assert.deepEqual(fullClaude.windows, []);
+  assert.deepEqual(fullClaude.localResetKinds, ['session', 'weekly']);
+  assert.equal(fullClaude.localAllReset, true);
+});
+
+test('runtime does not seed an old online row, shares default accountKey across devices, and source switches supersede active probes', posix, async t => {
   const { write, deps } = fixture(t);
   write();
   const prior = mapClaudeUsageToProvider({ seven_day: { utilization: 9 } },
@@ -111,9 +176,12 @@ test('runtime does not seed an old online row, and source switches supersede act
   assert.deepEqual(cached.getSnapshot().providers, []);
   await cached.refresh({ provider: 'claude' }, 'manual');
   assert.equal(cached.getSnapshot().providers[0].source, 'local');
+  assert.equal(cached.getSnapshot().providers[0].accountKey, SHARED_LOCAL_QUOTA_ACCOUNT_KEY);
   assert.notEqual(cached.getSnapshot().providers[0].accountKey, accountKey);
   const another = (await collectLimitsOnce({ ...opt, deviceId: 'other-device' }, deps)).providers[0];
-  assert.notEqual(cached.getSnapshot().providers[0].accountKey, another.accountKey);
+  assert.equal(cached.getSnapshot().providers[0].accountKey, another.accountKey);
+  assert.equal(localQuotaAccountKey({ deviceId: 'mac' }), localQuotaAccountKey({ deviceId: 'win' }));
+  assert.equal(localQuotaAccountKey({ claudeLocalQuotaAccountKey: accountKey, deviceId: 'mac' }), accountKey);
 
   let begin;
   let complete;
@@ -137,6 +205,147 @@ test('runtime does not seed an old online row, and source switches supersede act
   assert.deepEqual(switched.getSnapshot().providers.map(row => [row.source, row.accountKey]), [['local', accountKey]]);
 });
 
+test('Windows WSL local quota picks newest running cache, rejects unsafe files, retains lastGood when stopped, and never touches network', async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-wsl-quota-'));
+  const calls = [];
+  const forbidden = (name) => () => { calls.push(name); throw new Error(name); };
+  t.after(() => {
+    fs.rmSync(dir, { recursive: true, force: true });
+    assert.deepEqual(calls, []);
+  });
+  const olderFile = path.join(dir, 'older.json');
+  const newerFile = path.join(dir, 'newer.json');
+  const badFile = path.join(dir, 'bad.json');
+  const bigFile = path.join(dir, 'big.json');
+  const linkFile = path.join(dir, 'link.json');
+  const missingFile = path.join(dir, 'missing.json');
+  fs.writeFileSync(olderFile, JSON.stringify(cache(base - 10 * 60_000, 15)));
+  fs.writeFileSync(newerFile, JSON.stringify(cache(base - 2 * 60_000, 33)));
+  fs.writeFileSync(badFile, '{broken');
+  fs.writeFileSync(bigFile, ' '.repeat(4097));
+  try { fs.symlinkSync(newerFile, linkFile); } catch (_) { /* skip symlink if platform denies */ }
+
+  const winDeps = {
+    platform: 'win32',
+    now: () => base,
+    fetch: forbidden('network'),
+    claudeWebFetch: forbidden('Claude Web'),
+    resolveClaudeWebCredential: forbidden('credential resolver'),
+    env: { CLAUDE_WEB_COOKIE: 'ignored', CLAUDE_CODE_OAUTH_TOKEN: 'ignored' },
+    readFile: forbidden('credential file'),
+    spawn: forbidden('child process'),
+    runClaudeUsageCli: forbidden('/usage'),
+    runClaudeAuthStatus: forbidden('/status'),
+    runClaudeVersion: forbidden('CLI version')
+  };
+
+  // Picks newest valid file and ignores missing/bad/oversized/symlink.
+  const picked = await readWslLocalQuota({
+    ...winDeps,
+    wslQuotaPaths: [missingFile, olderFile, badFile, bigFile, linkFile, newerFile]
+  }, base);
+  assert.equal(picked.status, 'ok');
+  assert.equal(picked.reading.windows.seven_day.usedPercent, 33);
+
+  // Only bad/oversized/symlink -> unavailable; only missing -> notConfigured.
+  assert.equal((await readWslLocalQuota({ ...winDeps, wslQuotaPaths: [badFile, bigFile] }, base)).status, 'unavailable');
+  assert.equal((await readWslLocalQuota({ ...winDeps, wslQuotaPaths: [missingFile] }, base)).status, 'notConfigured');
+
+  // No running WSL distros -> unavailable, and LimitsRuntime retains lastGood.
+  const stoppedExec = () => Buffer.from('');
+  let distrosRunning = true;
+  const runtime = createLimitsRuntime(
+    { ...opt, deviceId: 'win-laptop' },
+    {
+      ...winDeps,
+      autoStart: false,
+      exec: () => (distrosRunning ? Buffer.from('Debian\n') : stoppedExec()),
+      wslQuotaPaths: undefined,
+      lstat: (target) => {
+        if (distrosRunning && target.includes('Debian\\home\\sen')) return fs.promises.lstat(newerFile);
+        return Promise.reject(Object.assign(new Error('ENOENT'), { code: 'ENOENT' }));
+      },
+      open: (target, flags) => fs.promises.open(target.includes('Debian\\home\\sen') ? newerFile : missingFile, flags),
+      readdirSync: () => ['sen']
+    }
+  );
+  t.after(() => runtime.stop());
+  await runtime.refresh({ provider: 'claude' }, 'manual');
+  const first = runtime.getSnapshot().providers[0];
+  assert.equal(first.status, 'ok');
+  assert.equal(first.source, 'local');
+  assert.equal(first.accountKey, SHARED_LOCAL_QUOTA_ACCOUNT_KEY);
+  assert.equal(first.windows.find(w => w.kind === 'weekly').usedPercent, 33);
+
+  // Stop WSL: runtime receives unavailable and preserves lastGood reading.
+  distrosRunning = false;
+  await runtime.refresh({ provider: 'claude' }, 'manual');
+  const afterStop = runtime.getSnapshot().providers[0];
+  assert.equal(afterStop.status, 'unavailable');
+  assert.equal(afterStop.windows.find(w => w.kind === 'weekly').usedPercent, 33);
+});
+
+test('bidirectional Hub sync merges Mac and Windows local caches, keeps newer offline reading, and merges SQLite history', async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-local-sync-'));
+  let now = Date.parse('2026-12-21T10:00:00.000Z');
+  const resetIso = new Date(now + 2 * 24 * 60 * 60_000).toISOString();
+  const store = createLimitsHistoryStore(path.join(dir, 'sync.sqlite'), { now: () => now });
+  t.after(async () => {
+    await store.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  const macRow = (atIso, used) => mapClaudeUsageToProvider(
+    { seven_day: { utilization: used, resets_at: resetIso } },
+    { source: 'local', accountKey: SHARED_LOCAL_QUOTA_ACCOUNT_KEY, updatedAt: atIso }
+  );
+  const winRow = (atIso, used) => mapClaudeUsageToProvider(
+    { seven_day: { utilization: used, resets_at: resetIso } },
+    { source: 'local', accountKey: SHARED_LOCAL_QUOTA_ACCOUNT_KEY, updatedAt: atIso }
+  );
+
+  // 1. Mac refreshes at 10:00 (20%), Windows updates at 10:30 (35%) -> single merged card showing 35%.
+  const t1000 = '2026-12-21T10:00:00.000Z';
+  const t1030 = '2026-12-21T10:30:00.000Z';
+  const t1100 = '2026-12-21T11:00:00.000Z';
+  now = Date.parse('2026-12-21T10:35:00.000Z');
+  const bothOnline = aggregateLimits([
+    { deviceId: 'mac', stale: false, limits: { providers: [macRow(t1000, 20)] } },
+    { deviceId: 'win', stale: false, limits: { providers: [winRow(t1030, 35)] } }
+  ], 600_000, now);
+  assert.equal(bothOnline.providers.length, 1);
+  assert.equal(bothOnline.providers[0].windows[0].usedPercent, 35);
+  assert.equal(bothOnline.providers[0].stale, false);
+  await store.record('client|hub', bothOnline);
+  await store.record('client|hub', bothOnline); // duplicate read ignored
+
+  // 2. Windows sleeps and goes device.stale=true at 10:50 -> Mac (10:00, online) MUST NOT overwrite 10:30!
+  now = Date.parse('2026-12-21T10:50:00.000Z');
+  const winOffline = aggregateLimits([
+    { deviceId: 'mac', stale: false, limits: { providers: [macRow(t1000, 20)] } },
+    { deviceId: 'win', stale: true, limits: { providers: [winRow(t1030, 35)] } }
+  ], 600_000, now);
+  assert.equal(winOffline.providers.length, 1);
+  assert.equal(winOffline.providers[0].sourceDeviceId, 'win');
+  assert.equal(winOffline.providers[0].windows[0].usedPercent, 35);
+  assert.equal(winOffline.providers[0].stale, false);
+
+  // 3. Mac manually refreshes CCGuard at 11:00 (48%) -> supersedes Windows 10:30.
+  now = Date.parse('2026-12-21T11:01:00.000Z');
+  const macRefreshed = aggregateLimits([
+    { deviceId: 'mac', stale: false, limits: { providers: [macRow(t1100, 48)] } },
+    { deviceId: 'win', stale: true, limits: { providers: [winRow(t1030, 35)] } }
+  ], 600_000, now);
+  assert.equal(macRefreshed.providers.length, 1);
+  assert.equal(macRefreshed.providers[0].sourceDeviceId, 'mac');
+  assert.equal(macRefreshed.providers[0].windows[0].usedPercent, 48);
+  await store.record('client|hub', macRefreshed);
+
+  const history = await store.query('client|hub', macRefreshed.providers[0]);
+  const weekly = history.windows.find(w => w.window.kind === 'weekly');
+  assert.deepEqual(weekly.points.map(p => p.value), [35, 48]);
+});
+
 test('same-account cache continues the native SQLite trend and deduplicates the producer observation time', posix, async t => {
   const { write, homeDir, deps } = fixture(t);
   let now = base;
@@ -156,7 +365,10 @@ test('same-account cache continues the native SQLite trend and deduplicates the 
   for (const [used, ageMinutes] of [[14, 3], [18, 10]]) {
     now += 20 * 60_000;
     const observed = now - ageMinutes * 60_000;
-    write(cache(observed, used));
+    write({ version: 1, observed_at: observed / 1000, windows: {
+      five_hour: { used_percentage: 0, resets_at: null },
+      seven_day: { used_percentage: used, resets_at: reset / 1000 }
+    } });
     await runtime.refresh({ provider: 'claude' }, 'manual');
     const snapshot = runtime.getSnapshot();
     assert.equal(snapshot.refreshMs, 60_000);
@@ -164,15 +376,15 @@ test('same-account cache continues the native SQLite trend and deduplicates the 
     row = limits.providers[0];
     assert.equal(row.updatedAt, new Date(observed).toISOString());
     assert.equal(row.stale, false);
-    assert.equal(aggregate(snapshot, now, true).providers[0].stale, true);
-    assert.equal(aggregate(snapshot, observed + 15 * 60_000 - 1).providers[0].stale, false);
-    const expired = aggregate({ ...snapshot, refreshMs: 30 * 60_000 }, observed + 15 * 60_000);
-    assert.equal(expired.providers[0].stale, true);
-    assert.equal(aggregate(snapshot, observed - 1).providers[0].stale, true);
-    assert.equal(aggregate({ ...snapshot, providers: [{ ...row, source: 'oauth' }] }).providers[0].stale, true);
+    // Offline device or >15m age does NOT mark Claude local quota stale anymore.
+    assert.equal(aggregate(snapshot, now, true).providers[0].stale, false);
+    assert.equal(aggregate(snapshot, observed + 15 * 60_000).providers[0].stale, false);
+    // Future observation beyond clock skew still marks stale.
+    assert.equal(aggregate(snapshot, observed - 61_000).providers[0].stale, true);
+    // Non-local source still follows ordinary staleness.
+    assert.equal(aggregate({ ...snapshot, providers: [{ ...row, source: 'oauth' }] }, observed + 15 * 60_000).providers[0].stale, true);
     await store.record('local', limits);
     await store.record('local', limits);
-    await store.record('local', expired);
   }
   const result = await store.query('local', row);
   assert.equal(result.persistent, true);

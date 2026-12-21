@@ -915,6 +915,9 @@
     if (provider?.hubQuotaOnly === true && provider.hubQuotaState && provider.hubQuotaState !== 'ok') {
       return limitProviderFailureLabel(provider);
     }
+    if (provider?.provider === 'claude' && provider?.source === 'local' && provider?.localAllReset === true) {
+      return t('limits.localQuota.allResetBadge');
+    }
     if (provider?.status && provider.status !== 'ok' && !provider.stale) return limitProviderFailureLabel(provider);
     const owned = presentationApi.limitProviderPlanValue(provider, { mimoProductLabel });
     // An explicitly empty owner value suppresses legacy account-label fallback.

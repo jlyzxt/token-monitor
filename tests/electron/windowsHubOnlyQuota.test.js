@@ -218,7 +218,7 @@ test('missing quota, vanished device, Hub disconnect, and expiry never fall back
   const winFreshClaude = claudeRow({ accountKey: 'win-fresh', source: 'oauth', updatedAt: new Date(BASE_MS).toISOString() });
   const winFreshAg = antigravityRow({ accountKey: 'win-fresh-ag', source: 'cli', updatedAt: new Date(BASE_MS).toISOString() });
 
-  // 1. Expired snapshot — even though Windows pulled at BASE_MS, original observation time stays stale.
+  // 1. Claude local quota stays fresh past 15m while windows have not reset; Antigravity still expires.
   const expiredStats = makeStats([
     makeDevice(MAC_ID, [macClaudeOld, macAgOld], { updatedAt: new Date(BASE_MS).toISOString(), receivedAt: new Date(BASE_MS).toISOString() }),
     makeDevice(WIN_ID, [winFreshClaude, winFreshAg])
@@ -226,8 +226,8 @@ test('missing quota, vanished device, Hub disconnect, and expiry never fall back
   const expiredView = projectLimitStatsForDisplay(expiredStats, winHubOptions({ nowMs: BASE_MS }));
   const expClaude = expiredView.limits.providers.find((p) => p.provider === 'claude');
   const expAg = expiredView.limits.providers.find((p) => p.provider === 'antigravity');
-  assert.equal(expClaude.stale, true);
-  assert.equal(expClaude.hubQuotaState, 'expired');
+  assert.equal(expClaude.stale, false);
+  assert.equal(expClaude.hubQuotaState, 'ok');
   assert.equal(expClaude.updatedAt, macClaudeOld.updatedAt);
   assert.equal(expAg.stale, true);
   assert.equal(expAg.hubQuotaState, 'expired');
@@ -433,11 +433,12 @@ test('native SQLite history records valid Hub snapshots once, skips expired/disc
   // Duplicate sync of exact same observation does not duplicate.
   await store.record('client|https://hub-a.local', proj1.limits);
 
-  // Disconnected and expired snapshots do not write points.
+  // Disconnected snapshots do not write points; Claude local snapshots stay valid past 15m (within resetsAt).
   const disc1 = projectLimitStatsForDisplay(stats1, winHubOptions({ hubConnected: false, nowMs: BASE_MS }));
   await store.record('client|https://hub-a.local', disc1.limits);
-  const exp1 = projectLimitStatsForDisplay(stats1, winHubOptions({ nowMs: obs1 + 15 * 60_000 }));
-  await store.record('client|https://hub-a.local', exp1.limits);
+  const later1 = projectLimitStatsForDisplay(stats1, winHubOptions({ nowMs: obs1 + 15 * 60_000 }));
+  assert.equal(later1.limits.providers.find((p) => p.provider === 'claude').stale, false);
+  await store.record('client|https://hub-a.local', later1.limits);
 
   // New valid observation appends cleanly.
   now = obs2 + 60_000;
@@ -880,10 +881,10 @@ test('Hub-only quota stays connected on HTTP /api/stats while SSE is down, enfor
   assert.equal(h.ctx.isHubQuotaConnected(), true);
   assert.equal(h.presentationRefreshes.length, refreshesBeforeRetryFail);
 
-  // HTTP /api/stats succeeds with an 18-minute-old Mac snapshot: Hub stays connected, row is expired and NOT recorded.
+  // HTTP /api/stats succeeds with an 18-minute-old non-local Claude snapshot: Hub stays connected, row is expired and NOT recorded.
   now += 60_000;
   const expiredObs = new Date(now - 18 * 60_000).toISOString();
-  nextReply = () => ({ ok: true, json: async () => makeStats([makeDevice(MAC_ID, [claudeRow({ updatedAt: expiredObs, windows: [{ kind: 'weekly', windowMinutes: 10_080, usedPercent: 99, resetsAt: RESET_ISO }] })])], now) });
+  nextReply = () => ({ ok: true, json: async () => makeStats([makeDevice(MAC_ID, [claudeRow({ source: 'oauth', updatedAt: expiredObs, windows: [{ kind: 'weekly', windowMinutes: 10_080, usedPercent: 99, resetsAt: RESET_ISO }] })])], now) });
   assert.deepEqual({ ...(await h.ctx.refreshLimitProvider('claude')) }, { ok: true });
   assert.equal(h.ctx.isHubQuotaConnected(), true);
   visible = h.ctx.electronPresentationStats(h.ctx.latestStats);
@@ -928,9 +929,9 @@ test('first hubQuotaExpiryTimer tick catches snapshot expiry that occurred befor
     fetchFromHub: async () => { throw new Error('should not fetch'); }
   });
 
-  // Observation is 14m30s old at T=0 -> still fresh (15m TTL).
-  const obsIso = new Date(now - (14 * 60_000 + 30_000)).toISOString();
-  const stats = makeStats([makeDevice(MAC_ID, [claudeRow({ updatedAt: obsIso })])], now);
+  // Observation is 9m30s old at T=0 -> still fresh (10m TTL = 2 * 5m refreshMs) for non-local Claude.
+  const obsIso = new Date(now - (9 * 60_000 + 30_000)).toISOString();
+  const stats = makeStats([makeDevice(MAC_ID, [claudeRow({ source: 'oauth', updatedAt: obsIso })])], now);
   h.ctx.setLatestHubStatsCache(stats, 'client', 1, 'client|https://mac-hub.local:17321');
   h.ctx.sendPush({ event: 'stats', data: { stats, reason: 'ingest' } }, { skipExport: true });
 
@@ -938,7 +939,7 @@ test('first hubQuotaExpiryTimer tick catches snapshot expiry that occurred befor
   assert.equal(initialRow.hubQuotaState, 'ok');
   assert.equal(initialRow.stale, false);
 
-  // Advance clock 60s past the 15m TTL with NO other refresh, then run tick #1.
+  // Advance clock 60s past the 10m TTL with NO other refresh, then run tick #1.
   now += 60_000;
   assert.equal(h.presentationRefreshes.length, 0);
   assert.equal(h.ctx.checkHubQuotaExpiry(), true);
@@ -950,4 +951,11 @@ test('first hubQuotaExpiryTimer tick catches snapshot expiry that occurred befor
   // Second tick with no further state change does not redundantly refresh.
   assert.equal(h.ctx.checkHubQuotaExpiry(), false);
   assert.equal(h.presentationRefreshes.length, 1);
+});
+
+test('claudeLocalQuotaEnabled and claudeHubQuotaEnabled stay mutually exclusive in settings', () => {
+  const mainSrc = fs.readFileSync(path.join(ROOT, 'src/electron/main.js'), 'utf8');
+  assert.match(mainSrc, /merged\.claudeHubQuotaEnabled = merged\.claudeLocalQuotaEnabled \? false : merged\.claudeHubQuotaEnabled === true;/);
+  assert.match(mainSrc, /claudeLocalQuotaEnabled: patch\.claudeHubQuotaEnabled === true/);
+  assert.match(mainSrc, /claudeHubQuotaEnabled: patch\.claudeLocalQuotaEnabled === true/);
 });

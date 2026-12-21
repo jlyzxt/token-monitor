@@ -14492,7 +14492,7 @@ function renderLimitProviderCheckboxesNow() {
     if (usageItems.length) optionsInner?.append(limitProviderUsageItemsList(id, usageItems, reusableSettingInputs));
     const settingsList = settings ? limitProviderSettingsList(id, settings, reusableSettingInputs) : null;
     if (settingsList) optionsInner.append(settingsList);
-    if (id === 'claude' && state.appInfo?.platform === 'darwin') {
+    if (id === 'claude' && (state.appInfo?.platform === 'darwin' || state.appInfo?.platform === 'win32')) {
       optionsInner.append(claudeLocalQuotaHistorySetting());
     }
     if ((id === 'claude' || id === 'antigravity') && isWindowsHubClientUi()) {
@@ -15036,7 +15036,12 @@ function hubQuotaSourceSetting(providerId) {
   }
   modeSelect.value = enabled ? 'hub' : 'local';
   modeSelect.addEventListener('change', () => {
-    void saveSettings({ [enabledKey]: modeSelect.value === 'hub' });
+    const nextEnabled = modeSelect.value === 'hub';
+    if (providerId === 'claude' && nextEnabled) {
+      void saveSettings({ [enabledKey]: true, claudeLocalQuotaEnabled: false });
+      return;
+    }
+    void saveSettings({ [enabledKey]: nextEnabled });
   });
   modeRow.append(modeTitle, modeSelect);
   group.append(modeRow);
@@ -15149,9 +15154,10 @@ function limitProviderSettingsList(providerId, settings, reusableInputs = null) 
     input.type = 'checkbox';
     const localMode = providerId === 'claude' && (state.settings?.claudeLocalQuotaEnabled === true || isHubQuotaModeActive('claude'));
     const isLocalSwitch = setting.key === 'claudeLocalQuotaEnabled';
+    const supportsLocalQuota = state.appInfo?.platform === 'darwin' || state.appInfo?.platform === 'win32';
     const available = (!setting.requiresConfiguredKey || Boolean(state.settings?.[setting.requiresConfiguredKey]))
-      && (!localMode || (isLocalSwitch && !isHubQuotaModeActive('claude')))
-      && (!isLocalSwitch || state.settings?.claudeLocalQuotaEnabled === true || state.appInfo?.platform === 'darwin');
+      && (!localMode || isLocalSwitch)
+      && (!isLocalSwitch || state.settings?.claudeLocalQuotaEnabled === true || supportsLocalQuota);
     const storedValue = state.settings?.[setting.key];
     const defaultValue = setting.defaultValue !== false;
     input.checked = available && (storedValue === undefined ? defaultValue : storedValue !== false);
@@ -15159,6 +15165,10 @@ function limitProviderSettingsList(providerId, settings, reusableInputs = null) 
     item.classList.toggle('is-disabled', !available);
     if (!existingInput) {
       input.addEventListener('change', async () => {
+        if (isLocalSwitch && input.checked) {
+          await saveSettings({ claudeLocalQuotaEnabled: true, claudeHubQuotaEnabled: false });
+          return;
+        }
         await saveSettings({ [setting.key]: input.checked });
         if (setting.key === 'codexResetForecastEnabled') {
           clearCodexResetForecastRetryTimer();
@@ -15170,7 +15180,10 @@ function limitProviderSettingsList(providerId, settings, reusableInputs = null) 
     }
     const desc = document.createElement('span');
     desc.className = 'settings-note settings-item-desc';
-    desc.textContent = t(setting.descKey);
+    const descKey = isLocalSwitch && state.appInfo?.platform === 'win32'
+      ? 'settings.limits.claudeLocalQuotaDescWin'
+      : setting.descKey;
+    desc.textContent = t(descKey);
     item.append(copy, input, desc);
     if (canReset) {
       desc.id = 'workbuddyQuotaTotalNote';

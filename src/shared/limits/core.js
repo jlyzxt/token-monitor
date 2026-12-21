@@ -17,7 +17,7 @@ const VALID_STATUSES = new Set(['ok', 'disabled', 'notConfigured', 'unauthorized
 const VALID_SOURCES = new Set(['oauth', 'cli', 'web', 'rpc', 'local', 'api']);
 const VALID_LIMIT_WINDOW_SOURCES = new Set(['web', 'local']);
 const VALID_LIMIT_BOUNDARY_KINDS = new Set(['reset', 'expiry', 'mixed']);
-const VALID_SOURCE_DETAILS = new Set(['app', 'cli', 'ide', 'managed', 'unknown']);
+const VALID_SOURCE_DETAILS = new Set(['app', 'cli', 'ide', 'managed', 'reset', 'unknown']);
 const VALID_ACTION_REQUIREMENTS = new Set(['accountVerification', 'appSessionEncrypted']);
 const WINDOW_ORDER = ['session', 'daily', 'weekly', 'billing'];
 const MAX_ACCOUNT_LABEL_INPUT_LENGTH = 256;
@@ -588,10 +588,10 @@ function timestampMs(value) {
 }
 
 function isProviderStale(provider, summary, device, staleAfterMs, nowMs) {
-  if (device?.stale) return true;
   if (provider.provider === 'claude' && provider.source === 'local') {
     return !isFreshClaudeLocalQuota(Date.parse(provider.updatedAt || ''), nowMs);
   }
+  if (device?.stale) return true;
   const updatedAt = timestampMs(provider.updatedAt || summary.updatedAt);
   if (!updatedAt) return false;
   const threshold = Math.max(

@@ -3,6 +3,7 @@
 const { aggregateLimits, isProviderStale, normalizeLimitsSummary, projectLimitPlanLabels } = require('../../shared/limits/core');
 const { DEFAULT_STALE_AFTER_MS } = require('../../shared/syncUploadInterval');
 const { HUB_QUOTA_PROVIDERS, hubQuotaTargetDeviceId, isHubQuotaSourceActive } = require('../../shared/limits/hubQuotaSource');
+const { isClaudeLocalWindowReset } = require('../../shared/providers/claude/localQuotaFreshness');
 const { normalizeAntigravityQuotaSource, antigravityQuotaSourceAllows } = require('../../shared/providers/antigravity/quotaSource');
 
 const OPENCODE_COMPONENT_PROVENANCE_DETAIL = 'managed';
@@ -149,6 +150,77 @@ function isHubQuotaUsableRow(row) {
       || (row.balance !== null && row.balance !== undefined));
 }
 
+function projectClaudeLocalResetWindows(provider, nowMs) {
+  if (normalizeEnumId(provider?.provider) !== 'claude'
+    || normalizeEnumId(provider?.source) !== 'local'
+    || provider?.status !== 'ok') {
+    return provider;
+  }
+  const windows = Array.isArray(provider.windows) ? provider.windows : [];
+  const activeWindows = [];
+  const resetKinds = [];
+  for (const window of windows) {
+    if (isClaudeLocalWindowReset(window?.resetsAt, nowMs)) {
+      const kind = normalizeEnumId(window?.kind);
+      if (kind && !resetKinds.includes(kind)) resetKinds.push(kind);
+    } else {
+      activeWindows.push(window);
+    }
+  }
+  const allReset = activeWindows.length === 0
+    && (resetKinds.length > 0 || normalizeEnumId(provider.sourceDetail) === 'reset');
+  if (resetKinds.length === 0 && !allReset) return provider;
+  return {
+    ...provider,
+    windows: activeWindows,
+    localResetKinds: resetKinds,
+    localAllReset: allReset
+  };
+}
+
+function statsHaveClaudeLocalRow(stats) {
+  const isLocal = (row) => normalizeEnumId(row?.provider) === 'claude' && normalizeEnumId(row?.source) === 'local';
+  if (Array.isArray(stats?.limits?.providers) && stats.limits.providers.some(isLocal)) return true;
+  if (Array.isArray(stats?.devices)) {
+    for (const device of stats.devices) {
+      if (Array.isArray(device?.limits?.providers) && device.limits.providers.some(isLocal)) return true;
+    }
+  }
+  return false;
+}
+
+function applyClaudeLocalResetProjection(stats, nowMs) {
+  if (!stats || !statsHaveClaudeLocalRow(stats)) return stats;
+  let next = stats;
+  if (Array.isArray(stats.limits?.providers)) {
+    let changed = false;
+    const providers = stats.limits.providers.map((row) => {
+      const projected = projectClaudeLocalResetWindows(row, nowMs);
+      if (projected !== row) changed = true;
+      return projected;
+    });
+    if (changed) next = { ...next, limits: { ...next.limits, providers } };
+  }
+  if (Array.isArray(stats.devices)) {
+    let devicesChanged = false;
+    const devices = stats.devices.map((device) => {
+      const providers = device?.limits?.providers;
+      if (!Array.isArray(providers)) return device;
+      let changed = false;
+      const nextProviders = providers.map((row) => {
+        const projected = projectClaudeLocalResetWindows(row, nowMs);
+        if (projected !== row) changed = true;
+        return projected;
+      });
+      if (!changed) return device;
+      devicesChanged = true;
+      return { ...device, limits: { ...device.limits, providers: nextProviders } };
+    });
+    if (devicesChanged) next = { ...next, devices };
+  }
+  return next;
+}
+
 function projectHubOnlyProvider(stats, providerId, options, nowMs, staleAfterMs) {
   const targetDeviceId = hubQuotaTargetDeviceId(options, providerId, options.platform);
   const hubUrl = options.hubUrl === undefined ? undefined : String(options.hubUrl || '').trim();
@@ -187,14 +259,14 @@ function projectHubOnlyProvider(stats, providerId, options, nowMs, staleAfterMs)
         const hubQuotaState = !hubConnected
           ? 'disconnected'
           : (stale ? 'expired' : (row.status === 'ok' ? 'ok' : 'noData'));
-        return {
+        return projectClaudeLocalResetWindows({
           ...row,
           sourceDeviceId: targetDeviceId,
           stale,
           hubQuotaOnly: true,
           hubQuotaDeviceId: targetDeviceId,
           hubQuotaState
-        };
+        }, nowMs);
       });
     }
   }
@@ -355,7 +427,9 @@ function projectQuotaSources(stats, options) {
 }
 
 function projectLimitStatsForDisplay(stats, options = {}) {
-  return projectLimitPlanLabels(projectQuotaSources(stats, options), options.accountPresentation);
+  const projected = projectQuotaSources(stats, options);
+  const nowMs = projectionNowMs(stats, options);
+  return projectLimitPlanLabels(applyClaudeLocalResetProjection(projected, nowMs), options.accountPresentation);
 }
 
 module.exports = {

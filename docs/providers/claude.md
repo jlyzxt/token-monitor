@@ -85,23 +85,24 @@ The desktop **Allow Claude CLI fallback** setting defaults on. Turning it off pr
 
 An identity-resolution failure after successful OAuth quota is not allowed to fall through and mint a differently keyed CLI row. The limits runtime retains the previous stable account instead.
 
-### Local quota cache on macOS
+### Local quota cache (macOS and Windows WSL)
 
 Under **Settings → Limits → Claude**, enable **Use local Claude quota cache** to read CCGuard's
-existing per-user cache at `~/Library/Application Support/CCGuard Quota/usage.json`.
-This mode is opt-in and local to this desktop. It never asks CCGuard to refresh. Both manual
+per-user cache:
+- On macOS: `~/Library/Application Support/CCGuard Quota/usage.json`.
+- On Windows: `~/.local/share/ccguard-quota/usage.json` inside running WSL distributions (`\\wsl$\<distro>\home\<user>\...` and `/root/...`), leaving stopped distributions untouched and selecting the newest valid observation.
+
+This mode is opt-in, mutually exclusive with Claude Hub-only mode on Windows, and never asks CCGuard to refresh. Both manual
 and scheduled refreshes read only the file and skip Claude OAuth, Web accounts, credential validation,
-CLI fallback and the Claude service-status poll. Other providers and Claude transcript-based token
+CLI fallback and the Claude service-status poll. Other providers (including Antigravity Hub-only mode on Windows) and Claude transcript-based token
 and cost accounting are unchanged.
 
 The version 1 file contains `observed_at` (Unix seconds) and `windows` with `five_hour` and/or
-`seven_day` entries (`used_percentage` and `resets_at` in Unix seconds, or null). Only the intended
-user's private cache file is read. A missing, invalid or at least 15-minute-old snapshot is not recorded
-as a new reading. An expired quota window is ignored and a missing reset is not invented. Refreshing
-repeatedly does not change the observation time. The cache cannot supply model-specific windows or
-prepaid credits.
+`seven_day` entries (`used_percentage` and `resets_at` in Unix seconds, or null). macOS checks POSIX ownership/modes (`0700` dir, `0600` file, `O_NOFOLLOW`); Windows WSL reads reject symlinks/non-regular files and cap reads at 4 KiB without checking POSIX uid/mode bits over 9P.
 
-By default, the native quota history keeps the cache in a separate, device-specific stream. To continue
+Readings do not expire on a fixed 15-minute age limit: only implausibly future timestamps (>60s ahead) are rejected, and Hub aggregation keeps the newest `observed_at` across devices even when the reporting device is offline (`device.stale`). Each window stays valid until its `resets_at` passes; reset windows are hidden from the active meters and shown with a neutral reset note in presentation without writing synthetic zero points into SQLite history. When all windows have reset, the reading remains `status: 'ok'` with `sourceDetail: 'reset'` and empty windows. Refreshing repeatedly does not change the observation time. The cache cannot supply model-specific windows or prepaid credits.
+
+By default, local caches on macOS and Windows share one default `accountKey` (`hashKey('claude-local-quota', 'shared')`) so Hub sync merges both devices into one card and one continuous SQLite trend. To continue
 an existing account's trend, choose that account under **Local Claude quota history** before enabling
 the cache, but only if you know the cache belongs to it. No account is inferred from a cache or checked
 online. If the cache starts reporting a different account, remove the old association before recording

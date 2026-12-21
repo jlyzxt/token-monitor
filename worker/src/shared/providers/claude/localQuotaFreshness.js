@@ -3,13 +3,20 @@
 
 'use strict';
 
-// Collection and presentation share the expiry of the producer's observation.
-const MAX_AGE_MS = 15 * 60_000;
+// Collection and presentation treat local observations as valid until their
+// window resets, rejecting only implausibly future timestamps.
+const MAX_FUTURE_SKEW_MS = 60_000;
 
 /** @param {number} observedAt @param {number} now */
 function isFreshClaudeLocalQuota(observedAt, now) {
-  const age = now - observedAt;
-  return age >= 0 && age < MAX_AGE_MS;
+  return Number.isFinite(observedAt) && observedAt > 0 && observedAt <= now + MAX_FUTURE_SKEW_MS;
 }
 
-module.exports = { isFreshClaudeLocalQuota };
+/** @param {string | number | null | undefined} resetsAt @param {number} now */
+function isClaudeLocalWindowReset(resetsAt, now) {
+  if (resetsAt === null || resetsAt === undefined || resetsAt === '') return false;
+  const resetMs = typeof resetsAt === 'number' ? resetsAt : Date.parse(String(resetsAt));
+  return Number.isFinite(resetMs) && resetMs <= now;
+}
+
+module.exports = { isClaudeLocalWindowReset, isFreshClaudeLocalQuota };

@@ -15,7 +15,7 @@ const { aggregateLimits, normalizeLimitProvider } = require('../../limits/core')
 const { abortError, runWithProbeDeadline } = require('../../probeDeadline');
 const { claudeWebAccountMetadata, normalizeClaudeManagedAccounts } = require('./webAccounts');
 const { hashKey } = require('../../hashKey');
-const { localQuotaAccountKey, readLocalQuota } = require('./localQuota');
+const { localQuotaAccountKey, readLocalQuota, readWslLocalQuota } = require('./localQuota');
 const { listRunningWslDistros } = require('../../wslUsage');
 const { CLAUDE_PROBE_ARGS, prepareClaudeProbeDir } = require('./probe');
 const {
@@ -1506,14 +1506,28 @@ async function fetchClaudeAccountsLimits(options = {}, deps = {}) {
 
 async function fetchClaudeLocalQuota(options, deps) {
   const metadata = { source: 'local', accountKey: localQuotaAccountKey(options) };
-  if ((deps.platform || process.platform) !== 'darwin') {
+  const platform = deps.platform || process.platform;
+  if (platform !== 'darwin' && platform !== 'win32') {
     return normalizeLimitProvider({ provider: 'claude', ...metadata, status: 'unavailable' });
   }
   if (deps.signal?.aborted) throw abortError(deps.signal);
-  const result = await readLocalQuota(deps.homeDir || os.homedir(), (deps.now || Date.now)());
+  const nowMs = (deps.now || Date.now)();
+  const result = platform === 'darwin'
+    ? await readLocalQuota(deps.homeDir || os.homedir(), nowMs)
+    : await readWslLocalQuota(deps, nowMs);
   if (deps.signal?.aborted) throw abortError(deps.signal);
   if (result.status !== 'ok' || !result.reading) {
     return normalizeLimitProvider({ provider: 'claude', ...metadata, status: result.status });
+  }
+  if (result.reading.allReset === true) {
+    return normalizeLimitProvider({
+      provider: 'claude',
+      ...metadata,
+      sourceDetail: 'reset',
+      status: 'ok',
+      updatedAt: result.reading.updatedAt,
+      windows: []
+    });
   }
   return mapClaudeUsageToProvider(result.reading.windows, { ...metadata, updatedAt: result.reading.updatedAt });
 }

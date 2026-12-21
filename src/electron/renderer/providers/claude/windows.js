@@ -6,9 +6,16 @@
   if (typeof module === 'object' && module.exports) module.exports = factory;
   if (root) (root.TokenMonitorProviderWindows ||= {}).claude = factory;
 })(/** @type {any} */ (typeof window !== 'undefined' ? window : globalThis), /** @param {Record<string, any>} deps */ function createWindows(deps) {
-  const { windowForKind, limitWindowNode, providerWindowLabel, windowsForKind, spendWindow, providerWindowText, tagUsageItem, formatDuration, expiryDateLabel, resetCreditsNode, optionalFiniteNumber, formatMoney, settings, limitNoteRowNode } = deps;
+  const { windowForKind, limitWindowNode, providerWindowLabel, windowsForKind, spendWindow, providerWindowText, tagUsageItem, formatDuration, expiryDateLabel, resetCreditsNode, optionalFiniteNumber, formatMoney, settings, limitNoteRowNode, t } = deps;
 
   /** @param {any} provider @param {any} color @param {any} windows @returns {any} */ function renderWindows(provider, color, windows) {
+    if (provider?.source === 'local' && provider?.localAllReset === true) {
+      windows.append(limitNoteRowNode({
+        label: t('limits.localQuota.allResetBadge'),
+        summary: t('limits.localQuota.allResetNote')
+      }));
+      return;
+    }
     // Claude usually shows session + one all-models weekly, but can carry a second
     // model-scoped weekly (the temporary "Fable only" promo cap). Render every
     // weekly the response actually has, and nothing when a bucket is absent — no
@@ -22,6 +29,16 @@
       // the full row instead of leaving a half-empty cell.
       if (weekly.label) node.classList.add('limit-window-wide');
       windows.append(node);
+    }
+    if (provider?.source === 'local' && Array.isArray(provider.localResetKinds) && provider.localResetKinds.length > 0) {
+      const present = new Set((provider.windows || []).map(/** @param {any} window */ (window) => window.kind));
+      for (const kind of provider.localResetKinds) {
+        if (present.has(kind)) continue;
+        windows.append(limitNoteRowNode({
+          label: providerWindowLabel(provider, { kind }),
+          summary: t('limits.localQuota.windowReset')
+        }));
+      }
     }
     // Usage credits: "$2.35 / $20.00" with a meter when a monthly spend limit is
     // set, "$2.35 spent" without one. Absent entirely when credits are off.

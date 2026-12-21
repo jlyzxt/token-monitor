@@ -2,14 +2,16 @@
 'use strict';
 
 const fs = require('node:fs');
-const os = require('node:os');
 const path = require('node:path');
 const { hashKey } = require('../../hashKey');
+const { listRunningWslDistros } = require('../../wslUsage');
 const { isFreshClaudeLocalQuota } = require('./localQuotaFreshness');
 
 const MAX_BYTES = 4096;
 const MAX_EPOCH_SECONDS = 253402300799;
 const WINDOW_NAMES = /** @type {const} */ (['five_hour', 'seven_day']);
+const SHARED_LOCAL_QUOTA_ACCOUNT_KEY = hashKey('claude-local-quota', 'shared');
+const WSL_LOCAL_QUOTA_REL_PATH = '.local\\share\\ccguard-quota\\usage.json';
 
 /** @param {unknown} value */
 function normalizeClaudeLocalQuotaAccountKey(value) {
@@ -37,16 +39,28 @@ function decodeLocalQuota(input, now) {
   if (!isFreshClaudeLocalQuota(observedMs, now)) return null;
   /** @type {Partial<Record<typeof WINDOW_NAMES[number], { usedPercent: number, resetsAt: string | null }>>} */
   const windows = {};
+  /** @type {Array<typeof WINDOW_NAMES[number]>} */
+  const resetWindowNames = [];
   for (const name of WINDOW_NAMES) {
     const item = objectRecord(snapshot[name]);
     if (!item) continue;
     const used = item.used_percentage;
     if (typeof used !== 'number' || !Number.isFinite(used) || used < 0 || used > 100) continue;
     const reset = epochSeconds(item.resets_at);
-    if (item.resets_at !== null && (reset === null || reset * 1000 <= now)) continue;
+    if (item.resets_at !== null && reset === null) continue;
+    if (reset !== null && reset * 1000 <= now) {
+      resetWindowNames.push(name);
+      continue;
+    }
     windows[name] = { usedPercent: used, resetsAt: reset === null ? null : new Date(reset * 1000).toISOString() };
   }
-  return Object.keys(windows).length ? { updatedAt: new Date(observedMs).toISOString(), windows } : null;
+  if (Object.keys(windows).length) {
+    return { updatedAt: new Date(observedMs).toISOString(), windows, allReset: false, resetWindowNames };
+  }
+  if (resetWindowNames.length) {
+    return { updatedAt: new Date(observedMs).toISOString(), windows: {}, allReset: true, resetWindowNames };
+  }
+  return null;
 }
 
 /**
@@ -90,13 +104,105 @@ async function readLocalQuota(home, now) {
 }
 
 /**
+ * Enumerate CCGuard quota cache files inside running WSL distributions.
+ * Leaves stopped distributions untouched.
+ * @param {{ wslQuotaPaths?: string[], readdirSync?: typeof fs.readdirSync, exec?: Function, platform?: string }} [deps]
+ * @returns {{ distrosRunning: boolean, paths: string[] }}
+ */
+function wslLocalQuotaPaths(deps = {}) {
+  if (Array.isArray(deps.wslQuotaPaths)) {
+    return { distrosRunning: true, paths: deps.wslQuotaPaths };
+  }
+  const distros = listRunningWslDistros(deps);
+  if (distros.length === 0) return { distrosRunning: false, paths: [] };
+  const readdirSync = deps.readdirSync || fs.readdirSync;
+  /** @type {string[]} */
+  const paths = [];
+  for (const distro of distros) {
+    const homeDir = `\\\\wsl$\\${distro}\\home`;
+    try {
+      for (const user of readdirSync(homeDir)) {
+        paths.push(`\\\\wsl$\\${distro}\\home\\${user}\\${WSL_LOCAL_QUOTA_REL_PATH}`);
+      }
+    } catch (_) { /* distro has no /home or it is unreadable */ }
+    paths.push(`\\\\wsl$\\${distro}\\root\\${WSL_LOCAL_QUOTA_REL_PATH}`);
+  }
+  return { distrosRunning: true, paths };
+}
+
+/**
+ * Read the newest valid CCGuard quota cache from running WSL distributions.
+ * Windows 9P paths do not expose POSIX uid or reliable mode bits, so reject
+ * symlinks/non-regular files, enforce MAX_BYTES, and strictly validate JSON.
+ * @param {{ wslQuotaPaths?: string[], lstat?: typeof fs.promises.lstat, open?: typeof fs.promises.open, readdirSync?: typeof fs.readdirSync, exec?: Function, platform?: string }} [deps]
+ * @param {number} [now]
+ */
+async function readWslLocalQuota(deps = {}, now = Date.now()) {
+  const { distrosRunning, paths } = wslLocalQuotaPaths(deps);
+  if (!distrosRunning) return /** @type {const} */ ({ status: 'unavailable' });
+  const lstat = deps.lstat || fs.promises.lstat;
+  const open = deps.open || fs.promises.open;
+  /** @type {ReturnType<typeof decodeLocalQuota>} */
+  let best = null;
+  let bestObservedMs = -Infinity;
+  let sawInvalid = false;
+  for (const filePath of paths) {
+    let handle;
+    try {
+      const entry = await lstat(filePath);
+      if (entry.isSymbolicLink() || !entry.isFile() || entry.size > MAX_BYTES) {
+        sawInvalid = true;
+        continue;
+      }
+      handle = await open(filePath, fs.constants.O_RDONLY);
+      const info = await handle.stat();
+      if (!info.isFile() || info.size > MAX_BYTES) {
+        sawInvalid = true;
+        continue;
+      }
+      const bytes = Buffer.alloc(MAX_BYTES + 1);
+      let count = 0;
+      while (count < bytes.length) {
+        const { bytesRead } = await handle.read(bytes, count, bytes.length - count, count);
+        if (bytesRead === 0) break;
+        count += bytesRead;
+      }
+      if (count > MAX_BYTES) {
+        sawInvalid = true;
+        continue;
+      }
+      const reading = decodeLocalQuota(JSON.parse(bytes.toString('utf8', 0, count)), now);
+      if (!reading) {
+        sawInvalid = true;
+        continue;
+      }
+      const observedMs = Date.parse(reading.updatedAt);
+      if (observedMs > bestObservedMs) {
+        best = reading;
+        bestObservedMs = observedMs;
+      }
+    } catch (error) {
+      if (/** @type {NodeJS.ErrnoException} */ (error)?.code === 'ENOENT') continue;
+      sawInvalid = true;
+    } finally {
+      if (handle) await handle.close();
+    }
+  }
+  if (best) return /** @type {const} */ ({ status: 'ok', reading: best });
+  return sawInvalid
+    ? /** @type {const} */ ({ status: 'unavailable' })
+    : /** @type {const} */ ({ status: 'notConfigured' });
+}
+
+/**
  * Never infer an account from the cache. Its producer does not attest to one.
- * An unbound cache gets a separate, device-specific history identity.
+ * By default, Mac and Windows local caches share a single history identity so
+ * both devices merge into one card and one trend stream.
  * @param {{claudeLocalQuotaAccountKey?: string, deviceId?: string}} options
  */
 function localQuotaAccountKey(options) {
-  return normalizeClaudeLocalQuotaAccountKey(options.claudeLocalQuotaAccountKey)
-    || hashKey('claude-local-quota', options.deviceId || os.hostname());
+  return normalizeClaudeLocalQuotaAccountKey(options?.claudeLocalQuotaAccountKey)
+    || SHARED_LOCAL_QUOTA_ACCOUNT_KEY;
 }
 
 /** @param {unknown} value */
@@ -123,4 +229,14 @@ function fenceClaudeTransport(fetch, cacheMode) {
   };
 }
 
-module.exports = { decodeLocalQuota, fenceClaudeTransport, isClaudeNetworkUrl, localQuotaAccountKey, normalizeClaudeLocalQuotaAccountKey, readLocalQuota };
+module.exports = {
+  SHARED_LOCAL_QUOTA_ACCOUNT_KEY,
+  decodeLocalQuota,
+  fenceClaudeTransport,
+  isClaudeNetworkUrl,
+  localQuotaAccountKey,
+  normalizeClaudeLocalQuotaAccountKey,
+  readLocalQuota,
+  readWslLocalQuota,
+  wslLocalQuotaPaths
+};

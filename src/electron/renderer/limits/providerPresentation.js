@@ -284,6 +284,9 @@
       if (state === 'deviceMissing') return { label: 'Source device not on Hub', key: 'limits.hubQuota.status.deviceMissing', tone: 'warn' };
       if (state === 'noData') return { label: 'No quota data', key: 'limits.hubQuota.status.noData', tone: 'sync' };
     }
+    if (providerId(provider) === 'claude' && sourceId(provider) === 'local' && provider?.localAllReset === true) {
+      return { label: 'Reset', key: 'limits.localQuota.allResetBadge', tone: 'sync' };
+    }
     const status = statusId(provider);
     if (provider.stale) return { label: 'Stale', tone: 'stale' };
     const policy = policies[providerId(provider)];
