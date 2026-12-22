@@ -4,9 +4,9 @@ const base = require('./electron-builder.windows.config');
 
 module.exports = {
   ...base,
-  appId: 'com.javis.tokenmonitor.winhubquotatest',
-  productName: 'Token Monitor Hub Quota Test',
-  directories: { ...base.directories, output: 'dist/win-hub-quota-test' },
+  appId: 'com.javis.tokenmonitor.ccguard',
+  productName: 'Token Monitor CCGuard',
+  directories: { ...base.directories, output: 'dist/ccguard' },
   extraResources: [
     ...(base.win?.extraResources || []),
     {
@@ -19,13 +19,12 @@ module.exports = {
     ...base.win,
     extraResources: [],
     target: [
-      { target: 'portable', arch: ['x64'] },
       { target: 'dir', arch: ['x64'] }
     ],
     verifyUpdateCodeSignature: false,
     signtoolOptions: undefined
   },
   portable: {
-    artifactName: 'Token-Monitor-Hub-Quota-Test-${version}.${ext}'
+    artifactName: 'Token-Monitor-CCGuard-${version}.${ext}'
   }
 };

@@ -583,14 +583,16 @@ test('settings classification, publication, renderer projection, and i18n keys p
     }
   }
 
-  // Standalone Windows test build config has isolated appId/productName/output and no official updater feed.
+  // Standalone Windows CCGuard build config has isolated appId/productName/output, unpacked dir target, and no official updater feed.
   const winTestCfg = require('../../scripts/electron-builder.win-hub-quota-test.config');
-  assert.equal(winTestCfg.appId, 'com.javis.tokenmonitor.winhubquotatest');
-  assert.equal(winTestCfg.productName, 'Token Monitor Hub Quota Test');
-  assert.equal(winTestCfg.directories.output, 'dist/win-hub-quota-test');
+  assert.equal(winTestCfg.appId, 'com.javis.tokenmonitor.ccguard');
+  assert.equal(winTestCfg.productName, 'Token Monitor CCGuard');
+  assert.equal(winTestCfg.directories.output, 'dist/ccguard');
   assert.equal(winTestCfg.publish, null);
   assert.equal(winTestCfg.win.verifyUpdateCodeSignature, false);
   assert.ok(winTestCfg.extraResources.some((entry) => entry.to === 'token-monitor-win-hub-quota-test.json'));
+  assert.ok(winTestCfg.win.target.some((entry) => entry.target === 'dir'));
+  assert.ok(!winTestCfg.win.target.some((entry) => entry.target === 'portable'));
 });
 
 test('presentation helpers display Hub source and original observation time even with showLimitSource off', () => {

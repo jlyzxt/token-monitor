@@ -18,7 +18,7 @@ if (ccguardProfile) {
 const winHubQuotaTestBuild = app.isPackaged && process.platform === 'win32'
   && fs.existsSync(path.join(process.resourcesPath, 'token-monitor-win-hub-quota-test.json'));
 const winHubQuotaTestProfile = winHubQuotaTestBuild
-  ? path.join(process.env.APPDATA || path.join(os.homedir(), 'AppData', 'Roaming'), 'Token Monitor Hub Quota Test') : '';
+  ? path.join(process.env.APPDATA || path.join(os.homedir(), 'AppData', 'Roaming'), 'Token Monitor CCGuard') : '';
 if (winHubQuotaTestProfile) {
   process.env.TOKEN_MONITOR_SHARED_DIR = winHubQuotaTestProfile;
   process.env.TOKSCALE_CONFIG_DIR = path.join(winHubQuotaTestProfile, 'tokscale');
@@ -539,11 +539,9 @@ const { createDefaultSettings, resettableSettingsDefaults, defaultLimitProviderO
 
 if (!app.isPackaged) loadDotEnv();
 
-const APP_NAME = ccguardLocalBuild
+const APP_NAME = (ccguardLocalBuild || winHubQuotaTestBuild)
   ? 'Token Monitor CCGuard'
-  : winHubQuotaTestBuild
-    ? 'Token Monitor Hub Quota Test'
-    : 'Token Monitor';
+  : 'Token Monitor';
 const APP_ICON_PATH = path.join(__dirname, '..', '..', 'assets', 'icon.png');
 const WINDOWS_APP_ICON_PATH = path.join(__dirname, '..', '..', 'assets', 'icon-win.png');
 
@@ -619,7 +617,7 @@ if (winHubQuotaTestProfile) {
   app.setPath('sessionData', winHubQuotaTestProfile);
 }
 if (process.platform === 'win32') {
-  app.setAppUserModelId(winHubQuotaTestBuild ? 'com.javis.tokenmonitor.winhubquotatest' : 'com.javis.tokenmonitor');
+  app.setAppUserModelId(winHubQuotaTestBuild ? 'com.javis.tokenmonitor.ccguard' : 'com.javis.tokenmonitor');
 }
 const gotLock = app.requestSingleInstanceLock();
 if (!gotLock) app.exit(0);
