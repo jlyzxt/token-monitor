@@ -21,6 +21,10 @@ New shared JavaScript modules start with `// @ts-check`. Existing JavaScript fil
 
 To dry-run the agent without posting: `npm run agent:once -- --dry-run`.
 
+### CCGuard cloud builds
+
+Only trigger a cloud build when explicitly requested. A commit or push request alone does not authorize a build. Follow the [fork packaging guide](README.md#ccguard-云端打包). Confirm the intended commit is on `origin/dev-local`, default to its tip and both platforms, and choose the next daily sequence across all platforms from local and remote tags. Push only the new tag to the fork. Never move an existing tag. Report the run, results and download links when available. Leave installation and Hub restarts to the user.
+
 ## Where guidance lives
 
 Start with the section for the behavior you are changing. Follow other links only when you cross that boundary. For a long file, scan its headings first.

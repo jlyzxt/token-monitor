@@ -1,0 +1,131 @@
+name: Package CCGuard
+
+on:
+  push:
+    tags: ['ccguard-*']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pack-ccguard-${{ github.ref }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  NODE_24_VERSION: '^24.24.0'
+
+jobs:
+  verify:
+    if: github.repository == 'jlyzxt/token-monitor' && github.event.created && !github.event.deleted
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      platforms: ${{ steps.plan.outputs.platforms }}
+      prefix: ${{ steps.plan.outputs.prefix }}
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: ${{ env.NODE_24_VERSION }}
+          cache: npm
+      - name: Validate tag and select platforms
+        id: plan
+        run: |
+          git merge-base --is-ancestor HEAD refs/remotes/origin/dev-local || {
+            echo "::error::Tagged commit must be on dev-local"
+            exit 1
+          }
+          if [[ ! "$GITHUB_REF_NAME" =~ ^ccguard-([0-9]{8}-[0-9]{2,})(-mac|-win)?$ ]]; then
+            echo "::error::Expected ccguard-YYYYMMDD-NN with optional -mac or -win"
+            exit 1
+          fi
+          build=${BASH_REMATCH[1]}
+          case "${BASH_REMATCH[2]}" in
+            -mac) platforms='["mac-arm64"]' ;;
+            -win) platforms='["win-x64"]' ;;
+            *)    platforms='["mac-arm64","win-x64"]' ;;
+          esac
+          version=$(node -p "require('./package.json').version")
+          echo "platforms=$platforms" >> "$GITHUB_OUTPUT"
+          echo "prefix=Token-Monitor-CCGuard-$version-$build-${GITHUB_SHA:0:8}" >> "$GITHUB_OUTPUT"
+      - run: npm ci
+      - run: npm run lint
+      - run: |
+          node --test tests/electron/claudeLocalQuota.test.js \
+            tests/electron/windowsHubOnlyQuota.test.js \
+            tests/shared/verifyVendoredTokscaleRelease.test.js
+
+  package:
+    name: Package ${{ matrix.platform }}
+    needs: verify
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: ${{ fromJSON(needs.verify.outputs.platforms) }}
+    runs-on: ${{ matrix.platform == 'mac-arm64' && 'macos-26' || 'windows-latest' }}
+    timeout-minutes: 30
+    env:
+      ZIP_FILE: ${{ needs.verify.outputs.prefix }}-${{ matrix.platform }}-r${{ github.run_attempt }}.zip
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: ${{ env.NODE_24_VERSION }}
+          cache: npm
+      - run: npm ci
+      - name: Package and verify Windows x64
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          npm run pack:win:ccguard
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $dir = 'dist/ccguard/win-unpacked'
+          $exe = Get-Item "$dir/Token Monitor CCGuard.exe"
+          Get-Item "$dir/resources/windows-dock/TokenMonitor.DockBackdrop.exe"
+          $version = node -p "require('./scripts/signpath-windows-artifacts').windowsApplicationProductVersion(require('./package.json'))"
+          if ($exe.VersionInfo.ProductVersion -ne $version) { throw 'Unexpected product version' }
+          $bytes = [IO.File]::ReadAllBytes($exe.FullName)
+          $pe = [BitConverter]::ToInt32($bytes, 0x3c)
+          if ([BitConverter]::ToUInt16($bytes, $pe + 4) -ne 0x8664) { throw 'Expected x64 executable' }
+          7z a -tzip $env:ZIP_FILE "$dir/*"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          7z t $env:ZIP_FILE
+      - name: Package and verify macOS arm64
+        if: runner.os == 'macOS'
+        run: |
+          npm run pack:mac:ccguard
+          app="Token Monitor CCGuard.app"
+          ditto -c -k --sequesterRsrc --keepParent "dist/ccguard/mac-arm64/$app" "$ZIP_FILE"
+          out=$(mktemp -d)
+          ditto -x -k "$ZIP_FILE" "$out"
+          plist="$out/$app/Contents/Info.plist"
+          test "$(plutil -extract CFBundleShortVersionString raw "$plist")" = "$(node -p "require('./package.json').version")"
+          test "$(plutil -extract CFBundleIdentifier raw "$plist")" = com.javis.tokenmonitor.ccguard
+          exe=$(plutil -extract CFBundleExecutable raw "$plist")
+          test "$(lipo -archs "$out/$app/Contents/MacOS/$exe")" = arm64
+          codesign --verify --deep --strict "$out/$app"
+      - id: upload
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          path: ${{ env.ZIP_FILE }}
+          archive: false
+          retention-days: 14
+          if-no-files-found: error
+      - name: Download and checksum
+        env:
+          URL: ${{ steps.upload.outputs.artifact-url }}
+        run: |
+          echo "### [$ZIP_FILE]($URL)" >> "$GITHUB_STEP_SUMMARY"
+          echo "Tag $GITHUB_REF_NAME · $GITHUB_SHA · $(wc -c < "$ZIP_FILE") bytes" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          digest=$(openssl dgst -sha256 -r "$ZIP_FILE" | cut -d' ' -f1)
+          echo "SHA256: $digest" >> "$GITHUB_STEP_SUMMARY"

@@ -32,8 +32,26 @@ node --test tests/electron/claudeLocalQuota.test.js tests/electron/windowsHubOnl
 
 最低 Node.js 22.22.0，优先用 CI 对齐的 Node 22/24。最少验证原生额度、历史、Token 同步互不影响；模拟缓存故障、Hub 断线与恢复、HTTP 可用但 SSE 断开、WSL 未启动、窗口重置感知、跨设备离线择新、Antigravity 过期及设备切换。不用真实 Claude/Antigravity 请求来验证禁网行为，使用注入的请求/CLI 替身或观察客户端。Windows 真机验收应同时复查其他提供方与 Hub 同步。
 
+### CCGuard 云端打包
+
+普通分支推送不会打包。首次使用时，确认 [Fork 的 Actions](https://github.com/jlyzxt/token-monitor/actions) 已启用，目标提交已推到 `dev-local` 并包含[打包工作流](.github/workflows/pack-ccguard.yml)。新建并单独推送 `ccguard-YYYYMMDD-NN` 标签打双端，末尾加 `-mac` 或 `-win` 只打对应平台。每天从 `01` 起跨平台递增，保留旧标签。
+
+```sh
+git fetch origin dev-local
+git log -1 --oneline origin/dev-local
+git ls-remote --tags --refs origin 'ccguard-20261222-*'
+# 示例，按实际日期和下一个可用序号修改
+tag=ccguard-20261222-01
+git tag "$tag" origin/dev-local
+git push origin "refs/tags/$tag"
+```
+
+登录 GitHub，在 [Actions](https://github.com/jlyzxt/token-monitor/actions) 中按标签找到对应运行，从 Artifacts 下载平台 ZIP（保留 14 天），用 Mac 的 `shasum -a 256` 或 Windows 的 `Get-FileHash` 核对构建摘要中的 SHA256。单端失败可单独重跑该任务。工作流不发布 Release，不自动安装。标签指向的提交决定包内代码，应用版本号可能相同。
+
+### 本地打包与手动替换
+
 - **Mac Apple Silicon:** `npm run pack:mac:ccguard`。输出 `dist/ccguard/mac-arm64/Token Monitor CCGuard.app`，本地 ad-hoc 签名，不是公证发行包。用 `codesign --verify --deep --strict` 和实际 App 的 `CFBundleShortVersionString` 检查产物。可用 `TOKEN_MONITOR_CCGUARD_ELECTRON_DIST` 指向与锁定版本一致的已验证 Electron arm64 ZIP。
-- **Windows x64:** 在具备 Windows 打包工具（包括 `csc.exe`）的 Windows 环境运行 `npm run pack:win:ccguard`（保留别名 `pack:win:hub-quota-test`）。只生成绿色目录版 `dist/ccguard/win-unpacked`（并自动尝试重置 NTFS 完整性级别为 `Medium`），退出旧程序后整包复制覆盖目标目录即可；不要覆盖官方安装，也不要自动发布。
+- **Windows x64:** 在具备 Windows 打包工具（包括 `csc.exe`）的 Windows 环境运行 `npm run pack:win:ccguard`（保留别名 `pack:win:hub-quota-test`）。只生成绿色目录版 `dist/ccguard/win-unpacked`（并自动尝试重置 NTFS 完整性级别为 `Medium`）。退出旧程序后将旧目录改名备份，再把完整新目录放到原路径，避免残留旧文件。保留数据目录，不覆盖官方安装。
 - **Hermes:** 本机定时检查官方稳定发布，以本地 `dev-local` 最新提交和官方发布标签在隔离目录合并，先回归再打 Mac 包。出现冲突、测试失败、签名失败或版本不符就停止，不交付旧包。只通知产物位置，不推送、不自动安装、不重启 Hub。它按官方版本检查，不会因同版本新增提交自动重打；定时脚本不在此仓库。解决上游合并冲突时保留 fork 入口，检查上游新增的文档测试是否依赖已移除的根目录旧 README。
 - **人工替换 Mac 包:** 先备份并正常退出 App，再只替换 App，保留数据目录。确认显示版本、Mac Hub 恢复、Windows 收到新数据、新鲜 CCGuard 快照进入 Claude 原生额度卡片，以及 Mac CCGuard 与 Windows WSL 双向 Claude 额度同步正常。
 
