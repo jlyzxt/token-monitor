@@ -817,6 +817,7 @@ function createMainHubQuotaHarness({ hubUrl = 'https://mac-hub.local:17321', now
     latestStatsMatchCurrentSource: () => true,
     maybeAdoptSharedSubscriptionRevision: noop,
     migrateCodexAdditionalLimits: noop,
+    leaderboard: null,
     scheduleMacWidgetSnapshot: noop,
     captureMacWidgetProducerOwner: () => null,
     updateEdgeDockCells: noop,

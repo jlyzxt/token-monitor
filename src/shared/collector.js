@@ -8,7 +8,7 @@ const { setTimeout: delay } = require('node:timers/promises');
 const { customPricingPath, tokscaleConfigDir } = require('./tokscaleConfig');
 const { catalogRevision, createPricingCatalogRefresher } = require('./pricingCatalog');
 const { senpiWatchSources } = require('./providers/senpi/paths');
-const { abortReason, throwIfAborted } = require('./abortSignal');
+const { abortReason, throwIfAborted, waitForSharedOperation } = require('./abortSignal');
 const { readJson, sharedDataDir } = require('./config');
 const { appVersion } = require('./appVersion');
 const { normalizeClientsCsv } = require('./clientTracking');
@@ -28,6 +28,7 @@ const { normalizeCustomScanPaths, customScanPathsFingerprint, tokscaleExtraDirsE
 const { TOKSCALE_CLIENT_ALIASES, tokscaleScanClientIds } = require('./tokscaleClientMapping');
 const {
   applyPeriodDelta,
+  copyParentProvenance,
   emptyPeriod,
   extractUsageBundleFromTokscale,
   mergeNormalizedPeriods,
@@ -82,6 +83,7 @@ const { createCursorSelfSync } = require('./providers/cursor/selfSync');
 const { createCursorUsageSource, snapshotUsageKey } = require('./providers/cursor/usageSource');
 const { isCursorDesktopStateWrite } = require('./providers/cursor/desktopState');
 const {
+  revokeWorkBuddyParent,
   applySessionMetadata,
   applyT3SessionParents,
   applySessionIdentities,
@@ -393,30 +395,6 @@ function isUnknownTokscaleClientError(error) {
     && !isUnknownTokscaleWindowError(error);
 }
 
-// The capability lookup is process-wide and must keep running so it can fill
-// the shared cache for a later collector. A superseded collector only gives up
-// its own wait: otherwise its in-flight tick keeps whenIdle() pending and holds
-// the replacement behind a probe it may no longer need.
-function waitForSharedCapabilityProbe(probe, signal) {
-  if (!signal) return Promise.resolve(probe);
-  if (signal.aborted) return Promise.reject(abortReason(signal));
-  return new Promise((resolve, reject) => {
-    let settled = false;
-    const finish = (callback, value) => {
-      if (settled) return;
-      settled = true;
-      signal.removeEventListener('abort', onAbort);
-      callback(value);
-    };
-    const onAbort = () => finish(reject, abortReason(signal));
-    signal.addEventListener('abort', onAbort, { once: true });
-    Promise.resolve(probe).then(
-      (supported) => finish(resolve, supported),
-      (error) => finish(reject, error)
-    );
-  });
-}
-
 // Discover capabilities only after a client rejection. The client's enum
 // values can come from help or the rejection itself. Both sources need the
 // same empty-home checks for fork-only ids before filtering the scan.
@@ -429,7 +407,7 @@ function retryWithKnownCapabilities(error, requested, command, emptyResult, retr
     command.identity,
     () => probeTokscaleCapabilities(command, options, error.tokscaleStderr)
   );
-  return waitForSharedCapabilityProbe(sharedProbe, signal).then((supported) => {
+  return waitForSharedOperation(sharedProbe, signal).then((supported) => {
     throwIfAborted(signal);
     if (!supported) return Promise.reject(error);
     const filtered = filterSupportedClients(requested, supported);
@@ -707,6 +685,7 @@ function propagateTodayProjects(today, periods, titleMetadata = {}) {
       // deleted, say) yields to the fresh link when that one resolves.
       if (session.nativeSessionId) target.nativeSessionId = session.nativeSessionId;
       if (session.t3ThreadId && !target.t3ParentLink) target.t3ThreadId = session.t3ThreadId;
+      if (titleMetadata.rejectedWorkBuddyParents?.has(key)) revokeWorkBuddyParent(target);
       const parentClient = session.parentClient || session.client;
       const targetParentClient = target.parentClient || target.client;
       if (session.parentSessionId && ((target.t3ParentLink && !session.t3ParentLink
@@ -717,6 +696,7 @@ function propagateTodayProjects(today, periods, titleMetadata = {}) {
           && (!target.parentSessionId || (!sessionHasPeriodUsage(period, targetParentClient, target.parentSessionId)
             && sessionHasPeriodUsage(period, parentClient, session.parentSessionId)))))) {
         target.parentSessionId = session.parentSessionId;
+        copyParentProvenance(target, session);
         if (session.t3ParentLink) target.t3ParentLink = true;
         else delete target.t3ParentLink;
         if (parentClient !== target.client) target.parentClient = parentClient;
@@ -821,6 +801,7 @@ function copySessionLinks(source, target, { preserveRangeParents = false } = {})
       if (preserveRangeParents
         && sessionHasPeriodUsage(target, session.parentClient || session.client, session.parentSessionId)) continue;
       session.parentSessionId = resolved.parentSessionId;
+      copyParentProvenance(session, resolved);
       if (resolved.t3ParentLink) session.t3ParentLink = true;
       else delete session.t3ParentLink;
       if (resolved.parentClient && resolved.parentClient !== session.client) session.parentClient = resolved.parentClient;
@@ -1140,8 +1121,9 @@ async function collectUsageOnce(options) {
     onTerminationUnconfirmed: () => reportTerminationUnconfirmed('tokscale-scan')
   }));
   const scanTitleClears = new Set();
+  const scanProjectIdentityCache = new Map();
   const finishScanJson = (json, period, includesCursor, cursorReport = cursorSnapshot?.[period]) => {
-    applyTokscaleSessionMetadata(json, { resolveProjects: projectsEnabled });
+    applyTokscaleSessionMetadata(json, { resolveProjects: projectsEnabled, projectIdentityCache: scanProjectIdentityCache });
     if (period === 'today') {
       for (const session of Array.isArray(json?.sessions) ? json.sessions : []) {
         if (session?.client === 'pi' && session.sessionId && session.title === '') {
@@ -1239,6 +1221,7 @@ async function collectUsageOnce(options) {
     invalidatedTitleKeys: new Set(),
     t3Titles: {},
     catalogTitleSources: {},
+    rejectedWorkBuddyParents: new Set(),
     revokedT3ThreadKeys: new Set(),
     changedT3ThreadKeys: new Set(),
     completeT3ParentRows: new WeakSet(),
@@ -1274,6 +1257,7 @@ async function collectUsageOnce(options) {
   let retainedAntigravityTurns;
   let dailyHistoryLiveDays = options.dailyHistoryLiveDays;
   let todayPartitions = null;
+  let timedOutClients = [];
   let scannedAntigravityToday;
   const anchor = options.todayOnlyAnchor;
   const anchorUsed = Boolean(
@@ -1324,6 +1308,7 @@ async function collectUsageOnce(options) {
       const synced = await maybeSyncAntigravity(syncClients, options.logger, options.homeDir || os.homedir(), {
         minIntervalMs: selfSyncThrottle.minIntervalForTick(options, 'antigravity'),
         run: options.runAntigravitySync,
+        onDeferred: options.onAntigravitySyncDeferred,
         syncLockPath: options.antigravitySyncLockPath,
         signal: options.signal,
         timeoutMs: options.selfSyncTimeoutMs,
@@ -1346,13 +1331,29 @@ async function collectUsageOnce(options) {
       if (cachedAntigravityToday) {
         freshPartitions.antigravity = copyAntigravityUsage(cachedAntigravityToday);
       } else if (scanClients) {
-        const todayJson = await runTokscaleFn({
-          clients: scanClients, flags: ['--today'], commandTimeoutMs, signal: options.signal,
-          liveScan: targetRequested && options.watchEvent === true
-        });
-        throwIfAborted(options.signal);
-        const bundle = extractScanBundle(todayJson);
-        freshPartitions = bundle.byClient;
+        // Each isolated --today invocation resolves its own date. Check both
+        // sides of the scan in case the child starts after midnight.
+        const assertRetryDate = () => {
+          if (localTodayKey(collectionDate(options.retryClock ?? options.now)) !== periodWindows.today.key) {
+            throw new Error('Local date changed during Today retry; retry the full scan');
+          }
+        };
+        const scanToday = async (clients) => {
+          if (clients !== scanClients) assertRetryDate();
+          const json = await runTokscaleFn({
+            clients, flags: ['--today'], commandTimeoutMs, signal: options.signal,
+            liveScan: targetRequested && options.watchEvent === true
+          });
+          throwIfAborted(options.signal);
+          if (clients !== scanClients) assertRetryDate();
+          return { byClient: extractScanBundle(json).byClient, report: cursorReports.get(json) || json };
+        };
+        const result = await scanTodayPartitions(scanClients, anchor, scanToday, options.signal);
+        freshPartitions = result.byClient;
+        timedOutClients = result.timedOutClients;
+        if (timedOutClients.length) {
+          options.logger?.(`Today scan timed out for ${timedOutClients.join(', ')}; retaining previous usage`);
+        }
         const unattributed = freshPartitions[UNATTRIBUTED_USAGE_CLIENT];
         const attributedClients = Object.keys(freshPartitions).filter((client) => client !== UNATTRIBUTED_USAGE_CLIENT);
         const missingTargets = targetClients.length > 1
@@ -1398,11 +1399,13 @@ async function collectUsageOnce(options) {
       todayPartitions = useTargetedPartitions
         ? replaceTodayPartitions(anchor.todayPartitions, freshPartitions, targetClients)
         : completeTodayPartitions(freshPartitions, normalizedClients);
-      antigravityScanned = !cachedAntigravityToday && (!useTargetedPartitions || targetClientSet.has('antigravity'));
+      antigravityScanned = !cachedAntigravityToday && !timedOutClients.includes('antigravity')
+        && (!useTargetedPartitions || targetClientSet.has('antigravity'));
       today = mergeTodayPartitions(todayPartitions);
-      if (useTargetedPartitions) {
+      if (useTargetedPartitions || timedOutClients.length) {
         for (const [key, session] of Object.entries(today.sessions || {})) {
-          if (!targetClientSet.has(session.client) && session.projectId === localSessionMetadataDeps.catalogProjects.today[key]) {
+          if (((useTargetedPartitions && !targetClientSet.has(session.client)) || timedOutClients.includes(session.client))
+            && session.projectId === localSessionMetadataDeps.catalogProjects.today[key]) {
             localSessionMetadataDeps.catalogProjectRows.add(session);
           }
         }
@@ -1832,6 +1835,7 @@ async function collectUsageOnce(options) {
       sessionIdentityVersion: sessionIdentitiesComplete ? SESSION_IDENTITY_VERSION : (anchor?.sessionIdentityVersion || 1),
       windowsPeriods,
       todayPartitions,
+      timedOutClients,
       ...(scannedAntigravityToday ? { scannedAntigravityToday } : {}),
       t3Titles,
       catalogTitleSources,
@@ -2109,6 +2113,47 @@ function wslPeriodsForPreview(wslAnchor, anchorDateKey, todayKey) {
     today: key === todayKey ? wslAnchor.today : null,
     month: key.slice(0, 7) === todayKey.slice(0, 7) ? wslAnchor.month : null
   };
+}
+
+// Keep the single scan on the hot path. Only a confirmed timeout with
+// exact rolling partitions permits serial retries after the child closes.
+async function scanTodayPartitions(clients, anchor, scan, signal) {
+  const timedOutClients = [];
+  let timeout;
+  try {
+    return { byClient: (await scan(clients)).byClient, timedOutClients };
+  } catch (error) {
+    throwIfAborted(signal);
+    if (error.code !== 'ETIMEDOUT') throw error;
+    timeout = error;
+  }
+  const requested = clients.split(',');
+  if (requested.length < 2 || !canTargetTodayPartitions(anchor, requested)) throw timeout;
+
+  const byClient = Object.create(null);
+  for (const client of requested) {
+    let result;
+    try {
+      result = await scan(client);
+    } catch (error) {
+      throwIfAborted(signal);
+      if (error.code !== 'ETIMEDOUT') throw error;
+      timedOutClients.push(client);
+      byClient[client] = anchor.todayPartitions[client];
+      continue;
+    }
+    // Empty reports have an empty unattributed partition. Reject actual
+    // unattributed usage, another client's rows and unrecognized empties.
+    const partitions = result.byClient;
+    const unexpected = Object.keys(partitions).some(id => id !== client && id !== UNATTRIBUTED_USAGE_CLIENT);
+    const empty = Array.isArray(result.report?.entries) && result.report.entries.length === 0;
+    if (unexpected || periodHasUsage(partitions[UNATTRIBUTED_USAGE_CLIENT]) || (!partitions[client] && !empty)) {
+      throw new Error(`Invalid isolated Today report for ${client}`);
+    }
+    byClient[client] = partitions[client] || emptyPeriod();
+  }
+  if (timedOutClients.length === requested.length) throw timeout;
+  return { byClient, timedOutClients };
 }
 
 function completeTodayPartitions(partitions, clientsCsv) {
@@ -2409,10 +2454,13 @@ function startCollector(options) {
   let lastTickReasonCode = null;
   let lastTickFailureCode = null;
   let watchFallbackCode = null;
+  let watchFallbackDirectoryWatches;
+  let watchFallbackFileWatches;
   let lastWatchFailureCode = null;
   let tickHadFailure = false;
   let antigravitySourceScanDue = false;
   let antigravityStartupSync = null;
+  let antigravitySourceObserved = false;
   // Direct callers can gate intervals and enable Live debounce independently.
   // Widening a future Live scan after a failure must not wake idle intervals.
   const liveBatch = createWatchBatch();
@@ -2439,9 +2487,9 @@ function startCollector(options) {
   });
   const restoreCursorSource = kind => sourceSyncQueue.restore(['cursor'], kind);
   const selfSyncedClients = normalizeClientsCsv(clients).split(',').filter((client) => SELF_SYNCED_CLIENTS.has(client));
-  const nonCursorSyncSelection = selection => selection === true
-    ? SELF_SYNC_KINDS.filter(client => client !== 'cursor')
-    : Array.isArray(selection) ? selection.filter(client => client !== 'cursor') : selection;
+  const withoutSync = (selection, kind) => selection === true
+    ? SELF_SYNC_KINDS.filter(client => client !== kind)
+    : Array.isArray(selection) ? selection.filter(client => client !== kind) : selection;
   let publishedCursorRevision = trackedClients.has('cursor') ? -1 : 0;
   const cursorSource = trackedClients.has('cursor') ? createCursorUsageSource({
     signal: runtimeSignal,
@@ -2474,7 +2522,7 @@ function startCollector(options) {
       throwIfAborted(signal);
       if (reports) {
         const { periods, days } = readScanWindows(plan, reports);
-        const metadata = { resolveProjects: options.projectsEnabled !== false };
+        const metadata = { resolveProjects: options.projectsEnabled !== false, projectIdentityCache: new Map() };
         for (const report of Object.values(periods)) applyTokscaleSessionMetadata(report, metadata);
         Object.assign(next, periods);
         if (days.length) {
@@ -2485,10 +2533,11 @@ function startCollector(options) {
           }
         }
       } else {
+        const metadata = { resolveProjects: options.projectsEnabled !== false, projectIdentityCache: new Map() };
         for (const [period, flags] of [['today', ['--today']], ['month', ['--month']], ['allTime', ['--since', allTimeSince]]]) {
           next[period] = await scan({ ...input, flags, commandTimeoutMs: period === 'allTime' ? allTimeScanTimeoutMs(options) : commandTimeoutMs });
           throwIfAborted(signal);
-          applyTokscaleSessionMetadata(next[period], { resolveProjects: options.projectsEnabled !== false });
+          applyTokscaleSessionMetadata(next[period], metadata);
         }
       }
       next.graph = null;
@@ -2881,6 +2930,11 @@ function startCollector(options) {
         mergeSelfSyncSelection(tickOptions.sourceSelfSync, tickOptions.acknowledgedSourceSync),
         antigravityAcknowledged
       ) || [];
+      // Startup borrows the source queue for one import. Only a real write
+      // warrants a retry timer. Keep historical reconciliation pending until
+      // the next successful import, even if the desktop stays idle meanwhile.
+      const retryableSourceSync = antigravityStartupSync === 'pending' && !antigravitySourceObserved
+        ? withoutSync(consumedSourceSync, 'antigravity') : consumedSourceSync;
       // A covering tick can update the cache, then discard its scan before
       // publication. Keep recovery due until Antigravity is published.
       if (scansAntigravity && selfSyncSelected(consumedSourceSync, 'antigravity')) {
@@ -2903,6 +2957,7 @@ function startCollector(options) {
         agentRuntime,
         osInfo: deviceOsInfo,
         now: collectedAt,
+        retryClock: options.now ?? Date.now,
         expectedCalendarKey: tickCalendarKey,
         includeHistory,
         qoderHistoryChanged,
@@ -2927,6 +2982,7 @@ function startCollector(options) {
         forceSelfSync: tickOptions.forceSelfSync ?? null,
         sourceSelfSync: tickOptions.sourceSelfSync ?? null,
         skipAntigravitySync: skipAntigravitySync || catalogOnly,
+        onAntigravitySyncDeferred: () => sourceSyncQueue.restore(retryableSourceSync, 'antigravity'),
         onAntigravitySynced: () => {
           if (antigravityStartupSync === 'pending') antigravityStartupSync = 'synced';
         },
@@ -2940,7 +2996,7 @@ function startCollector(options) {
         // Both selections name clients whose pending source event this tick has
         // already consumed — the queue's drain for one, its acknowledgement for
         // the other — so either is a legitimate restore.
-        onSelfSyncFailed: (kind) => sourceSyncQueue.restore(consumedSourceSync, kind),
+        onSelfSyncFailed: (kind) => sourceSyncQueue.restore(retryableSourceSync, kind),
         targetClients,
         cachedAntigravityToday: catalogOnly ? cachedAntigravityToday : undefined,
         sessionMetadataFallback,
@@ -3237,7 +3293,16 @@ function startCollector(options) {
       lastTickDurationMs = Math.max(0, tickFinishedAt - tickStartedAt);
       lastTickFailureCode = null;
       tickHadFailure = false;
-      if (scansAntigravity) {
+      // An isolated timeout published the other clients only. Keep the
+      // missed work pending without starting a new debounce or idle poll.
+      if (captured?.timedOutClients.length) {
+        if (retryIntervalActivity) intervalActivity.record(captured.timedOutClients);
+        if (watchTriggersCollection) {
+          scheduledUsageWatch = true;
+          liveBatch.record(captured.timedOutClients);
+        }
+      }
+      if (scansAntigravity && !captured?.timedOutClients.includes('antigravity')) {
         antigravitySourceScanDue = false;
         if (!anchored && antigravityStartupSync === 'synced') antigravityStartupSync = null;
       }
@@ -3250,7 +3315,7 @@ function startCollector(options) {
       }
       // A newly written Senpi header can expose a different project's child
       // tree during an anchored Today tick, before the fallback interval.
-      if (!anchored || trackedClients.has('senpi') || JSON.stringify(customCodexHomes()) !== watchedCodexHomes) setupWatchers();
+      if (!anchored || (trackedClients.has('senpi') && (!watchEvent || targetClients.length === 0 || targetClients.includes('senpi'))) || JSON.stringify(customCodexHomes()) !== watchedCodexHomes) setupWatchers();
       initialCollectionComplete = true;
       retryIntervalActivity = false;
       if (skipAntigravitySync) {
@@ -3381,7 +3446,12 @@ function startCollector(options) {
       pendingRefreshWsl ||= tickOptions.refreshWsl === true;
       pendingRolloverHistoryRetry = pendingRolloverHistoryRetry
         || Boolean(tickOptions.rolloverHistoryRetry);
-      pendingForceSelfSync = mergeSelfSyncSelection(pendingForceSelfSync, tickOptions.forceSelfSync);
+      // A refresh queued during an import already waits for its checkpoint.
+      // Keep the rescan and other providers' requests, but do not immediately
+      // force the same import again or acknowledge newer source events.
+      const forceSelfSync = selfSyncThrottle.syncStatus('antigravity').state === 'pending'
+        ? withoutSync(tickOptions.forceSelfSync, 'antigravity') : tickOptions.forceSelfSync;
+      pendingForceSelfSync = mergeSelfSyncSelection(pendingForceSelfSync, forceSelfSync);
       pendingSourceSelfSync = mergeSelfSyncSelection(pendingSourceSelfSync, tickOptions.sourceSelfSync);
       pendingTodayOnly = pendingTodayOnly === null
         ? Boolean(tickOptions.todayOnly)
@@ -3412,7 +3482,7 @@ function startCollector(options) {
       const initialResult = await performWithInputReplay(reason, {
         ...tickOptions,
         acknowledgedSourceSync: mergeSelfSyncSelection(tickOptions.acknowledgedSourceSync,
-          sourceSyncQueue.acknowledge(cursorSource ? nonCursorSyncSelection(tickOptions.forceSelfSync) : tickOptions.forceSelfSync))
+          sourceSyncQueue.acknowledge(cursorSource ? withoutSync(tickOptions.forceSelfSync, 'cursor') : tickOptions.forceSelfSync))
       });
       const initialOutcome = initialResult === true ? { historyFailed: Boolean(lastHistoryFailureCode) } : false;
       while (tickPending && !stopped) {
@@ -3439,7 +3509,7 @@ function startCollector(options) {
         pendingSourceSelfSync = null;
         pendingTodayOnly = null;
         pendingTargetClients = null;
-        const acknowledgedSourceSync = sourceSyncQueue.acknowledge(cursorSource ? nonCursorSyncSelection(forceSelfSync) : forceSelfSync);
+        const acknowledgedSourceSync = sourceSyncQueue.acknowledge(cursorSource ? withoutSync(forceSelfSync, 'cursor') : forceSelfSync);
         const result = await performWithInputReplay('coalesced', {
           forceHistory,
           refreshTodayHistory,
@@ -3560,6 +3630,9 @@ function startCollector(options) {
     if (!WATCH_DESCRIPTOR_ERROR_CODES.has(error?.code)) return;
     watchDescriptorFallback = true;
     watchFallbackCode = error.code;
+    // Only the macOS native watcher counts its watches.
+    watchFallbackDirectoryWatches = error.directoryWatches;
+    watchFallbackFileWatches = error.fileWatches;
     emitDiagnosticEvent({
       subsystem: 'watcher',
       code: 'watcher-polling-fallback',
@@ -3580,7 +3653,9 @@ function startCollector(options) {
     const watchOptions = {
       ...sourceOptions,
       antigravityAcpPaths,
-      ...(trackedClients.has('antigravity') ? { orcaUserDataDirs: orcaUserDataDirs(sourceOptions) } : {}),
+      ...(trackedClients.has('antigravity') || trackedClients.has('opencode')
+        ? { orcaUserDataDirs: orcaUserDataDirs(sourceOptions) }
+        : {}),
       codexHomes: customCodexHomes(),
       qoderMigrationSources: trackedClients.has('qoder') ? qoderMigrationWatchSources(sourceOptions) : [],
       ...(trackedClients.has('senpi') ? { senpiSources: senpiWatchSources(sourceOptions) } : {})
@@ -3596,7 +3671,9 @@ function startCollector(options) {
       Object.entries(watchRoots)
         .map(([client, dirs]) => [client, dirs.map(canonicalWatchPath)])
     );
-    const copilotExporter = rootsByClient.copilot ? copilotExporterWatch(os.homedir()) : null;
+    const copilotExporter = rootsByClient.copilot
+      ? copilotExporterWatch(sourceOptions.homeDir || os.homedir(), sourceOptions.env, sourceOptions.platform)
+      : null;
     const attributionOptions = { ...watchOptions, copilotExporter };
     // Watch targets and attribution prefixes are the same list everywhere except
     // a custom Copilot exporter, whose parent must be watched without becoming a
@@ -3705,6 +3782,7 @@ function startCollector(options) {
         // Cursor cloud sync.
         if (client === 'cursor' && (!isCursorDesktopStateWrite(filePath)
           || !sourceSyncRootsByClient.cursor.some((root) => path.dirname(path.resolve(filePath)) === path.resolve(root)))) continue;
+        if (client === 'antigravity') antigravitySourceObserved = true;
         sourceSyncQueue.record(client);
       }
       if (intervalRequiresActivity) intervalActivity.record(eventClients);
@@ -3929,6 +4007,8 @@ function startCollector(options) {
       watchEnabled,
       watchMode,
       watchFallbackCode,
+      watchFallbackDirectoryWatches,
+      watchFallbackFileWatches,
       lastWatchFailureCode,
       tickInFlight,
       tickPending,
@@ -3987,11 +4067,17 @@ function startCollector(options) {
     }, options.sessionActivityTimers);
     activityScheduler.start();
   }
-  if (trackedClients.has('codex') && options.codexLocalUsageEnabled !== false
-    && (options.codexDotsEnabled === true || (options.codexDotsEnabled === undefined
-      && (options.env || process.env).TOKEN_MONITOR_CODEX_LOCAL_USAGE === '1'))) {
+  const collectorEnv = options.env || process.env;
+  // Saved widget selections win; the headless agent has only its environment.
+  const codexWorkUsage = options.codexDotsEnabled === true
+    || (options.codexDotsEnabled === undefined && collectorEnv.TOKEN_MONITOR_CODEX_LOCAL_USAGE === '1');
+  const codexCloudUsage = options.codexCloudEnabled === true
+    || (options.codexCloudEnabled === undefined && collectorEnv.TOKEN_MONITOR_CODEX_CLOUD_USAGE === '1');
+  if (trackedClients.has('codex') && options.codexLocalUsageEnabled !== false && (codexWorkUsage || codexCloudUsage)) {
     codexLocalSource = createLocalUsageSource({
       ...sourceOptions,
+      workUsage: codexWorkUsage,
+      cloudUsage: codexCloudUsage,
       agentRuntime: options.agentRuntime,
       store: options.codexLocalUsageStore,
       onChange() {
