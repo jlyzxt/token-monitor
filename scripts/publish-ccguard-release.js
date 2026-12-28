@@ -132,7 +132,9 @@ function publishRelease(api, plan, artifacts, directory) {
   const uploaded = listAssets();
   requireMatch(new Set(uploaded.map(asset => asset.name)).size === uploaded.length, 'Duplicate Release asset names');
   for (const asset of uploaded) {
-    const resumable = release.draft && expected.has(asset.name) && asset.state === 'starter' && asset.size === 0;
+    const wanted = expected.get(asset.name);
+    const resumable = release.draft && wanted && asset.state === 'starter' && asset.digest == null
+      && (asset.size === 0 || asset.size === wanted.size);
     requireMatch(checkAsset(asset) || resumable, `Unexpected or mismatched Release asset: ${asset.name}`);
   }
 

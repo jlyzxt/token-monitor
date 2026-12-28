@@ -118,7 +118,7 @@ function githubMock() {
       assert.ok(endpoint.endsWith(`name=${wanted.name}`));
       const row = { id: wanted.id, name: wanted.name, digest: wanted.digest, size: wanted.size, state: 'uploaded' };
       if (row.name === windows.name && interruptWindows) {
-        assets.push({ ...row, state: 'starter', digest: null, size: 0 });
+        assets.push({ ...row, state: 'starter', digest: null });
         throw new Error('interrupted upload');
       }
       assets.push(row);
