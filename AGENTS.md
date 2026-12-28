@@ -148,7 +148,7 @@ git tag "$tag" origin/dev-local
 git push origin "refs/tags/$tag"
 ```
 
-登录 GitHub，在 [Actions](https://github.com/jlyzxt/token-monitor/actions) 中按标签找到对应运行，从 Artifacts 下载平台 ZIP（保留 14 天），用 Mac 的 `shasum -a 256` 或 Windows 的 `Get-FileHash` 核对构建摘要中的 SHA256。单端失败可单独重跑该任务。工作流不发布 Release，不自动安装。标签指向的提交决定包内代码，应用版本号可能相同。
+双端都通过后，同一标签会生成专用 [GitHub 预发布](https://github.com/jlyzxt/token-monitor/releases)。从该页面下载对应平台的 ZIP，用 Mac 的 `shasum -a 256` 或 Windows 的 `Get-FileHash` 核对发布说明中的 SHA256。单端失败可单独重跑，发布会使用各平台实际通过的构建。单端标签仅在 [Actions](https://github.com/jlyzxt/token-monitor/actions) 提供 ZIP，双端运行也保留 14 天的临时 Artifacts。预发布不设为 Latest，App 仍须手动替换。标签指向的提交决定包内代码，应用版本号可能相同。
 
 #### 本地打包与手动替换
 
