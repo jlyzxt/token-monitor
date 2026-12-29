@@ -2,7 +2,7 @@ name: Package CCGuard
 
 on:
   push:
-    tags: ['ccguard-v*', 'ccguard-recover-v0.116.0-r1']
+    tags: ['ccguard-v*', 'ccguard-recover-v0.116.0-r1', 'ccguard-recover-v0.116.0-r1-02']
 
 permissions:
   contents: read
@@ -15,7 +15,7 @@ env:
   NODE_24_VERSION: '^24.24.0'
 
 concurrency:
-  group: ccguard-release-${{ github.ref_name == 'ccguard-recover-v0.116.0-r1' && 'ccguard-v0.116.0-r1' || github.ref_name }}
+  group: ccguard-release-${{ startsWith(github.ref_name, 'ccguard-recover-') && 'ccguard-v0.116.0-r1' || github.ref_name }}
   cancel-in-progress: false
 
 jobs:
@@ -84,9 +84,26 @@ jobs:
           $bytes = [IO.File]::ReadAllBytes($exe.FullName)
           $pe = [BitConverter]::ToInt32($bytes, 0x3c)
           if ([BitConverter]::ToUInt16($bytes, $pe + 4) -ne 0x8664) { throw 'Expected x64 executable' }
-          7z a -tzip $env:ZIP_FILE "$dir/*"
+          $zipPath = Join-Path $PWD.Path $env:ZIP_FILE
+          Push-Location -LiteralPath $dir
+          try {
+            7z a -tzip $zipPath '*'
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          } finally {
+            Pop-Location
+          }
+          7z t $zipPath
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          7z t $env:ZIP_FILE
+          $archive = [IO.Compression.ZipFile]::OpenRead($zipPath)
+          try {
+            foreach ($member in @('Token Monitor CCGuard.exe', 'resources/windows-dock/TokenMonitor.DockBackdrop.exe')) {
+              if (@($archive.Entries | Where-Object { $_.FullName -ceq $member }).Count -ne 1) {
+                throw "Missing or duplicate ZIP member: $member"
+              }
+            }
+          } finally {
+            $archive.Dispose()
+          }
       - id: upload
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:

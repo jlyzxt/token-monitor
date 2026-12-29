@@ -125,8 +125,8 @@ test('rejects failed tests, failed Windows, and missing or wrong products', () =
   }
 });
 
-test('exact recovery control ref only accepts the pinned historical Windows run and artifact', () => {
-  const recovery = releasePlan({ ...env, GITHUB_REF: `refs/tags/${RECOVERY.ref}`, GITHUB_REF_NAME: RECOVERY.ref }, '0.116.0');
+function historicalSelection(ref, change = {}) {
+  const recovery = releasePlan({ ...env, GITHUB_REF: `refs/tags/${ref}`, GITHUB_REF_NAME: ref }, '0.116.0');
   assert.equal(recovery.mode, 'recover');
   assert.equal(recovery.sha, RECOVERY.sourceSha);
   assert.equal(recovery.workflowSha, env.GITHUB_SHA);
@@ -135,9 +135,9 @@ test('exact recovery control ref only accepts the pinned historical Windows run 
   }));
   const old = { ...windows, name: RECOVERY.artifactName, digest: RECOVERY.digest, id: RECOVERY.artifactId,
     size_in_bytes: RECOVERY.size, workflow_run: { id: RECOVERY.runId, head_sha: recovery.sha } };
-  const api = (change = {}) => endpoint => {
-    if (endpoint.includes('/git/ref/tags/')) return endpoint.endsWith(RECOVERY.ref) ? {
-      ref: `refs/tags/${RECOVERY.ref}`, object: { type: 'commit', sha: recovery.workflowSha }
+  const api = endpoint => {
+    if (endpoint.includes('/git/ref/tags/')) return endpoint.endsWith(ref) ? {
+      ref: `refs/tags/${ref}`, object: { type: 'commit', sha: recovery.workflowSha }
     } : { ref: `refs/tags/${RECOVERY.tag}`, object: { type: 'commit', sha: recovery.sha } };
     if (endpoint.endsWith(`/runs/${RECOVERY.runId}`)) return runInfo(
       RECOVERY.runId, RECOVERY.sourceTag, 1, 'pack-ccguard', recovery.sha
@@ -146,20 +146,53 @@ test('exact recovery control ref only accepts the pinned historical Windows run 
     if (endpoint.includes('/artifacts?')) return [{ artifacts: [{ ...old, ...change }] }];
     throw new Error(`Unexpected endpoint ${endpoint}`);
   };
-  const result = selectPackages(api(), recovery, null);
-  assert.equal(result.selected.length, 1);
-  assert.equal(result.selected[0].id, RECOVERY.artifactId);
-  assert.equal(result.selected[0].releaseName, selected[0].releaseName);
-  assert.throws(() => selectPackages(api({ id: 99 }), recovery, null), /recovery pin/);
+  return selectPackages(api, recovery, null).selected;
+}
+
+test('only the two exact recovery control refs accept the pinned historical Windows run and artifact', () => {
+  const [asset] = historicalSelection(RECOVERY.retryRef);
+  assert.deepEqual(historicalSelection(RECOVERY.ref), [asset]);
+  assert.equal(asset.id, RECOVERY.artifactId);
+  assert.equal(asset.releaseName, selected[0].releaseName);
+  assert.throws(() => historicalSelection(`${RECOVERY.ref}-03`), /package.json version/);
+  for (const changed of [{ id: 99 }, { digest }, { size_in_bytes: payload.length }]) {
+    assert.throws(() => historicalSelection(RECOVERY.retryRef, changed), /recovery pin/);
+  }
+});
+
+test('recovery verifies the historical ZIP listing with both files at their original paths', async t => {
+  // Captured with unzip -Z1 against artifact 18127194247.
+  const listing = fs.readFileSync(path.join(__dirname, '../fixtures/ccguard-legacy-win-zip.txt'), 'utf8').trimEnd().split(/\r?\n/);
+  const [asset] = historicalSelection(RECOVERY.retryRef);
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'ccguard-legacy-zip-'));
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+  // Mock only the download bytes. The archive member listing comes from the actual artifact.
+  const fixture = { ...asset, digest, size: payload.length };
+  fs.writeFileSync(path.join(directory, asset.name), payload);
+  await verifyDownloads(directory, [fixture], () => listing);
+  for (const member of asset.members) {
+    const relocated = listing.map(entry => entry === member ? member.replace('dist/ccguard/win-unpacked/', 'other/') : entry);
+    await assert.rejects(verifyDownloads(directory, [fixture], () => relocated), /missing or duplicate ZIP member/);
+    await assert.rejects(verifyDownloads(directory, [fixture], () => [...listing, member]), /missing or duplicate ZIP member/);
+  }
+  await assert.rejects(verifyDownloads(directory, [{ ...selected[0], name: asset.name }], () => listing), /missing or duplicate ZIP member/);
+  await assert.rejects(verifyDownloads(directory, [{ ...fixture, digest: asset.digest }], () => listing), /digest mismatch/);
+
+  if (process.env.CCGUARD_RECOVERY_ZIP) {
+    const archive = path.resolve(process.env.CCGUARD_RECOVERY_ZIP);
+    assert.equal(path.basename(archive), asset.name);
+    await verifyDownloads(path.dirname(archive), [asset]);
+    t.diagnostic(`Verified actual artifact ${asset.id}: ${asset.size} bytes, SHA-256, and both nested members`);
+  }
 });
 
 test('verifies downloaded bytes and rejects an extra wrapper ZIP', async t => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'ccguard-release-'));
   t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
   for (const asset of selected) fs.writeFileSync(path.join(directory, asset.name), payload);
-  const members = file => [selected.find(asset => file.endsWith(asset.name)).member];
+  const members = file => selected.find(asset => file.endsWith(asset.name)).members;
   await verifyDownloads(directory, selected, members);
-  await assert.rejects(verifyDownloads(directory, selected, file => [path.basename(file)]), /missing from ZIP/);
+  await assert.rejects(verifyDownloads(directory, selected, file => [path.basename(file)]), /missing or duplicate ZIP member/);
   fs.writeFileSync(path.join(directory, windows.name), Buffer.alloc(payload.length));
   await assert.rejects(verifyDownloads(directory, selected, members), /digest mismatch/);
 });

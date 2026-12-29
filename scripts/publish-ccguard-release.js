@@ -10,12 +10,13 @@ const { MAX_ATTEMPTS, macRunMatches, terminalMacResult, waitForMac } = require('
 const REPO = 'jlyzxt/token-monitor';
 const WORKFLOW = '.github/workflows/pack-ccguard.yml';
 const CONTENTS = {
-  'win-x64': 'Token Monitor CCGuard.exe',
-  'mac-arm64': 'Token Monitor CCGuard.app/Contents/Info.plist'
+  'win-x64': ['Token Monitor CCGuard.exe', 'resources/windows-dock/TokenMonitor.DockBackdrop.exe'],
+  'mac-arm64': ['Token Monitor CCGuard.app/Contents/Info.plist']
 };
 const DIGEST = /^sha256:[a-f0-9]{64}$/;
 const RECOVERY = {
   ref: 'ccguard-recover-v0.116.0-r1',
+  retryRef: 'ccguard-recover-v0.116.0-r1-02',
   tag: 'ccguard-v0.116.0-r1',
   sourceSha: '8b99dd1255249102162455e44f12fb6a220760bf',
   sourceTag: 'ccguard-20261229-01-win',
@@ -35,7 +36,7 @@ function releasePlan(env, version) {
   const { GITHUB_REPOSITORY: repo, GITHUB_REF_NAME: ref, GITHUB_SHA: workflowSha, GITHUB_EVENT_NAME: event } = env;
   requireMatch(repo === REPO && event === 'push' && env.GITHUB_REF === `refs/tags/${ref}`,
     'Only a tag push on the CCGuard fork can publish');
-  const mode = ref === RECOVERY.ref ? 'recover' : 'build';
+  const mode = ref === RECOVERY.ref || ref === RECOVERY.retryRef ? 'recover' : 'build';
   const tag = mode === 'recover' ? RECOVERY.tag : ref;
   const tagMatch = /^ccguard-v((?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*))-r([1-9][0-9]*)$/.exec(tag);
   requireMatch(tagMatch && tagMatch[1] === version, 'Expected ccguard-v<package.json version>-r<positive revision>');
@@ -76,7 +77,9 @@ function selectArtifact(plan, jobs, artifacts, platform, legacy = false) {
   `${name}: artifact provenance or digest did not match`);
   if (legacy) requireMatch(id === RECOVERY.artifactId && digest === RECOVERY.digest && size === RECOVERY.size,
     'Historical Windows artifact does not match the recovery pin');
-  return { name, releaseName: `${plan.prefix}-${platform}.zip`, id, runId: plan.runId, digest, size, member: CONTENTS[platform] };
+  // The pinned historical Windows archive includes the original 7-Zip input path.
+  const members = legacy ? CONTENTS[platform].map(member => `dist/ccguard/win-unpacked/${member}`) : CONTENTS[platform];
+  return { name, releaseName: `${plan.prefix}-${platform}.zip`, id, runId: plan.runId, digest, size, members };
 }
 
 function selectPackages(api, plan, macResult) {
@@ -128,7 +131,11 @@ async function verifyDownloads(directory, artifacts, listMembers = file =>
     const hash = createHash('sha256');
     for await (const chunk of fs.createReadStream(file)) hash.update(chunk);
     requireMatch(`sha256:${hash.digest('hex')}` === asset.digest, `${asset.name}: downloaded ZIP digest mismatch`);
-    requireMatch(listMembers(file).includes(asset.member), `${asset.name}: expected executable or bundle is missing from ZIP`);
+    const entries = listMembers(file);
+    for (const member of asset.members) {
+      requireMatch(entries.filter(entry => entry === member).length === 1,
+        `${asset.name}: missing or duplicate ZIP member: ${member}`);
+    }
   }
 }
 
