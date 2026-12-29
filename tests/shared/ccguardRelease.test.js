@@ -6,7 +6,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { test } = require('node:test');
-const { releasePlan, selectArtifact, selectPackages, verifyDownloads, publishRelease, RECOVERY } = require('../../scripts/publish-ccguard-release');
+const { releasePlan, selectArtifact, selectPackages, verifyDownloads, publishRelease } = require('../../scripts/publish-ccguard-release');
 
 const env = {
   GITHUB_REPOSITORY: 'jlyzxt/token-monitor',
@@ -84,7 +84,7 @@ test('accepts stable semver and a positive local revision on the fork only', () 
   const next = 'ccguard-v0.116.0-r10';
   assert.equal(releasePlan({ ...env, GITHUB_REF_NAME: next, GITHUB_REF: `refs/tags/${next}` }, '0.116.0').tag, next);
   for (const tag of ['ccguard-20261227-01', 'ccguard-20261229-01-win', 'ccguard-v0.116.0-r1-mac', 'ccguard-v0.116.0-r1-win',
-    'ccguard-v0.116.0-r01', 'ccguard-v0.116.0-r0', 'ccguard-v00.116.0-r1', 'ccguard-v0.115.0-r1']) {
+    'ccguard-recover-v0.116.0-r1', 'ccguard-recover-v0.116.0-r1-02', 'ccguard-v0.116.0-r01', 'ccguard-v0.116.0-r0', 'ccguard-v00.116.0-r1', 'ccguard-v0.115.0-r1']) {
     assert.throws(() => releasePlan({ ...env, GITHUB_REF_NAME: tag, GITHUB_REF: `refs/tags/${tag}` }, '0.116.0'), /package.json version/);
   }
   for (const overrides of [{ GITHUB_REPOSITORY: 'Javis603/token-monitor' }, { GITHUB_EVENT_NAME: 'workflow_dispatch' },
@@ -125,73 +125,16 @@ test('rejects failed tests, failed Windows, and missing or wrong products', () =
   }
 });
 
-function historicalSelection(ref, change = {}) {
-  const recovery = releasePlan({ ...env, GITHUB_REF: `refs/tags/${ref}`, GITHUB_REF_NAME: ref }, '0.116.0');
-  assert.equal(recovery.mode, 'recover');
-  assert.equal(recovery.sha, RECOVERY.sourceSha);
-  assert.equal(recovery.workflowSha, env.GITHUB_SHA);
-  const history = [job('verify', 1, first, last), job('Package win-x64', 1, first, last)].map(row => ({
-    ...row, run_id: RECOVERY.runId, head_sha: recovery.sha
-  }));
-  const old = { ...windows, name: RECOVERY.artifactName, digest: RECOVERY.digest, id: RECOVERY.artifactId,
-    size_in_bytes: RECOVERY.size, workflow_run: { id: RECOVERY.runId, head_sha: recovery.sha } };
-  const api = endpoint => {
-    if (endpoint.includes('/git/ref/tags/')) return endpoint.endsWith(ref) ? {
-      ref: `refs/tags/${ref}`, object: { type: 'commit', sha: recovery.workflowSha }
-    } : { ref: `refs/tags/${RECOVERY.tag}`, object: { type: 'commit', sha: recovery.sha } };
-    if (endpoint.endsWith(`/runs/${RECOVERY.runId}`)) return runInfo(
-      RECOVERY.runId, RECOVERY.sourceTag, 1, 'pack-ccguard', recovery.sha
-    );
-    if (endpoint.includes('/jobs?')) return [{ jobs: history }];
-    if (endpoint.includes('/artifacts?')) return [{ artifacts: [{ ...old, ...change }] }];
-    throw new Error(`Unexpected endpoint ${endpoint}`);
-  };
-  return selectPackages(api, recovery, null).selected;
-}
-
-test('only the two exact recovery control refs accept the pinned historical Windows run and artifact', () => {
-  const [asset] = historicalSelection(RECOVERY.retryRef);
-  assert.deepEqual(historicalSelection(RECOVERY.ref), [asset]);
-  assert.equal(asset.id, RECOVERY.artifactId);
-  assert.equal(asset.releaseName, selected[0].releaseName);
-  assert.throws(() => historicalSelection(`${RECOVERY.ref}-03`), /package.json version/);
-  for (const changed of [{ id: 99 }, { digest }, { size_in_bytes: payload.length }]) {
-    assert.throws(() => historicalSelection(RECOVERY.retryRef, changed), /recovery pin/);
-  }
-});
-
-test('recovery verifies the historical ZIP listing with both files at their original paths', async t => {
-  // Captured with unzip -Z1 against artifact 18127194247.
-  const listing = fs.readFileSync(path.join(__dirname, '../fixtures/ccguard-legacy-win-zip.txt'), 'utf8').trimEnd().split(/\r?\n/);
-  const [asset] = historicalSelection(RECOVERY.retryRef);
-  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'ccguard-legacy-zip-'));
-  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
-  // Mock only the download bytes. The archive member listing comes from the actual artifact.
-  const fixture = { ...asset, digest, size: payload.length };
-  fs.writeFileSync(path.join(directory, asset.name), payload);
-  await verifyDownloads(directory, [fixture], () => listing);
-  for (const member of asset.members) {
-    const relocated = listing.map(entry => entry === member ? member.replace('dist/ccguard/win-unpacked/', 'other/') : entry);
-    await assert.rejects(verifyDownloads(directory, [fixture], () => relocated), /missing or duplicate ZIP member/);
-    await assert.rejects(verifyDownloads(directory, [fixture], () => [...listing, member]), /missing or duplicate ZIP member/);
-  }
-  await assert.rejects(verifyDownloads(directory, [{ ...selected[0], name: asset.name }], () => listing), /missing or duplicate ZIP member/);
-  await assert.rejects(verifyDownloads(directory, [{ ...fixture, digest: asset.digest }], () => listing), /digest mismatch/);
-
-  if (process.env.CCGUARD_RECOVERY_ZIP) {
-    const archive = path.resolve(process.env.CCGUARD_RECOVERY_ZIP);
-    assert.equal(path.basename(archive), asset.name);
-    await verifyDownloads(path.dirname(archive), [asset]);
-    t.diagnostic(`Verified actual artifact ${asset.id}: ${asset.size} bytes, SHA-256, and both nested members`);
-  }
-});
-
 test('verifies downloaded bytes and rejects an extra wrapper ZIP', async t => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'ccguard-release-'));
   t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
   for (const asset of selected) fs.writeFileSync(path.join(directory, asset.name), payload);
   const members = file => selected.find(asset => file.endsWith(asset.name)).members;
   await verifyDownloads(directory, selected, members);
+  for (const member of selected[0].members) {
+    await assert.rejects(verifyDownloads(directory, selected, file => members(file).filter(entry => entry !== member)), /missing or duplicate ZIP member/);
+    await assert.rejects(verifyDownloads(directory, selected, file => [...members(file), member]), /missing or duplicate ZIP member/);
+  }
   await assert.rejects(verifyDownloads(directory, selected, file => [path.basename(file)]), /missing or duplicate ZIP member/);
   fs.writeFileSync(path.join(directory, windows.name), Buffer.alloc(payload.length));
   await assert.rejects(verifyDownloads(directory, selected, members), /digest mismatch/);
@@ -206,9 +149,7 @@ function githubMock(wantedAssets = selected, expectedPlan = plan, releaseId = 12
   const api = (endpoint, { method, body, file } = {}) => {
     if (method) writes.push([method, endpoint, body]);
     if (endpoint.includes('/git/ref/tags/')) {
-      const control = expectedPlan.mode === 'recover' && endpoint.endsWith(expectedPlan.ref);
-      return { ref: `refs/tags/${control ? expectedPlan.ref : expectedPlan.tag}`,
-        object: { type: 'commit', sha: control ? expectedPlan.workflowSha : tagSha } };
+      return { ref: `refs/tags/${expectedPlan.tag}`, object: { type: 'commit', sha: tagSha } };
     }
     if (endpoint.endsWith('/releases?per_page=100')) return [releases];
     if (endpoint.endsWith('/releases') && method === 'POST') {
@@ -291,24 +232,4 @@ test('Windows fallback publishes one asset and refuses a conflicting published a
   remote.writes.length = 0;
   assert.throws(() => publishRelease(remote.api, plan, selected, '/zips'), /Existing Release differs/);
   assert.deepEqual(remote.writes, []);
-});
-
-test('recovery adopts only the pinned compatible draft and refuses unfamiliar assets', () => {
-  const recovery = releasePlan({ ...env, GITHUB_REF: `refs/tags/${RECOVERY.ref}`, GITHUB_REF_NAME: RECOVERY.ref }, '0.116.0');
-  const remote = githubMock([selected[0]], recovery, RECOVERY.draftId);
-  const draft = { id: RECOVERY.draftId, draft: true, tag_name: recovery.tag, target_commitish: recovery.sha,
-    name: 'Previously prepared draft', html_url: 'https://example.test/ccguard' };
-  remote.releases.push(draft);
-  remote.assets.push({ name: 'unverified.zip', id: 44, state: 'uploaded' });
-  assert.throws(() => publishRelease(remote.api, recovery, [selected[0]], '/zips', 'Windows recovery'), /mismatched Release asset/);
-  assert.deepEqual(remote.writes, []);
-  remote.assets.pop();
-  draft.id += 1;
-  assert.throws(() => publishRelease(remote.api, recovery, [selected[0]], '/zips', 'Windows recovery'), /Existing Release differs/);
-  assert.deepEqual(remote.writes, []);
-  draft.id = RECOVERY.draftId;
-  publishRelease(remote.api, recovery, [selected[0]], '/zips', 'Windows recovery');
-  assert.deepEqual(remote.writes.map(([method]) => method), ['POST', 'PATCH']);
-  assert.equal(draft.name, 'Token Monitor CCGuard v0.116.0-r1');
-  assert.equal(draft.draft, false);
 });

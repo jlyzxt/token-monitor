@@ -14,19 +14,6 @@ const CONTENTS = {
   'mac-arm64': ['Token Monitor CCGuard.app/Contents/Info.plist']
 };
 const DIGEST = /^sha256:[a-f0-9]{64}$/;
-const RECOVERY = {
-  ref: 'ccguard-recover-v0.116.0-r1',
-  retryRef: 'ccguard-recover-v0.116.0-r1-02',
-  tag: 'ccguard-v0.116.0-r1',
-  sourceSha: '8b99dd1255249102162455e44f12fb6a220760bf',
-  sourceTag: 'ccguard-20261229-01-win',
-  runId: 52483000119,
-  artifactId: 18127194247,
-  artifactName: 'Token-Monitor-CCGuard-0.116.0-20261229-01-8b99dd12-win-x64-r1.zip',
-  digest: 'sha256:2433e6a6feeccc0c4b7880ddc50cea9b84dc0e702a0ccb8f4de21e24a9f7fcb3',
-  size: 162041251,
-  draftId: 502117952
-};
 
 function requireMatch(condition, message) {
   if (!condition) throw new Error(message);
@@ -36,8 +23,7 @@ function releasePlan(env, version) {
   const { GITHUB_REPOSITORY: repo, GITHUB_REF_NAME: ref, GITHUB_SHA: workflowSha, GITHUB_EVENT_NAME: event } = env;
   requireMatch(repo === REPO && event === 'push' && env.GITHUB_REF === `refs/tags/${ref}`,
     'Only a tag push on the CCGuard fork can publish');
-  const mode = ref === RECOVERY.ref || ref === RECOVERY.retryRef ? 'recover' : 'build';
-  const tag = mode === 'recover' ? RECOVERY.tag : ref;
+  const tag = ref;
   const tagMatch = /^ccguard-v((?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*))-r([1-9][0-9]*)$/.exec(tag);
   requireMatch(tagMatch && tagMatch[1] === version, 'Expected ccguard-v<package.json version>-r<positive revision>');
   requireMatch(/^[a-f0-9]{40}$/.test(workflowSha), 'Invalid workflow commit');
@@ -45,8 +31,7 @@ function releasePlan(env, version) {
   const runAttempt = Number(env.GITHUB_RUN_ATTEMPT);
   requireMatch([runId, runAttempt].every(number => Number.isSafeInteger(number) && number > 0),
     'Invalid workflow run or attempt');
-  const sha = mode === 'recover' ? RECOVERY.sourceSha : workflowSha;
-  return { repo, mode, tag, ref, sha, workflowSha, version, runId, runAttempt, prefix: `Token-Monitor-CCGuard-${tag.slice(8)}` };
+  return { repo, tag, sha: workflowSha, version, runId, runAttempt, prefix: `Token-Monitor-CCGuard-${tag.slice(8)}` };
 }
 
 function successfulExecution(jobs, plan, name) {
@@ -66,44 +51,33 @@ function successfulExecution(jobs, plan, name) {
   return { attempt, start: job.started_at, end: job.completed_at };
 }
 
-function selectArtifact(plan, jobs, artifacts, platform, legacy = false) {
+function selectArtifact(plan, jobs, artifacts, platform) {
   const { attempt, start, end } = successfulExecution(jobs, plan, `Package ${platform}`);
-  const name = legacy ? RECOVERY.artifactName : `${plan.prefix}-${platform}-a${attempt}.zip`;
+  const name = `${plan.prefix}-${platform}-a${attempt}.zip`;
   const matches = artifacts.filter(artifact => artifact.name === name);
   requireMatch(matches.length === 1, `${name}: missing or ambiguous artifact`);
   const { id, digest, size_in_bytes: size, workflow_run: run, expired, created_at: created } = matches[0];
   requireMatch(run?.id === plan.runId && run.head_sha === plan.sha && expired === false && created >= start && created <= end
     && Number.isSafeInteger(id) && id > 0 && Number.isSafeInteger(size) && size > 0 && DIGEST.test(digest),
   `${name}: artifact provenance or digest did not match`);
-  if (legacy) requireMatch(id === RECOVERY.artifactId && digest === RECOVERY.digest && size === RECOVERY.size,
-    'Historical Windows artifact does not match the recovery pin');
-  // The pinned historical Windows archive includes the original 7-Zip input path.
-  const members = legacy ? CONTENTS[platform].map(member => `dist/ccguard/win-unpacked/${member}`) : CONTENTS[platform];
-  return { name, releaseName: `${plan.prefix}-${platform}.zip`, id, runId: plan.runId, digest, size, members };
+  return { name, releaseName: `${plan.prefix}-${platform}.zip`, id, runId: plan.runId, digest, size, members: CONTENTS[platform] };
 }
 
 function selectPackages(api, plan, macResult) {
   verifyTag(api, plan);
   const runs = `repos/${REPO}/actions/runs`;
-  const windowsRun = plan.mode === 'recover' ? RECOVERY.runId : plan.runId;
+  const windowsRun = plan.runId;
   const endpoint = `${runs}/${windowsRun}`;
   const windows = api(endpoint);
   requireMatch(windows.id === windowsRun && windows.path === WORKFLOW && windows.event === 'push' &&
     windows.head_sha === plan.sha && windows.head_repository?.full_name === REPO && windows.repository?.full_name === REPO,
   'Incorrect Windows run identity');
-  if (plan.mode === 'recover') {
-    // The old tag can be removed after migration. The historical run still records its original ref.
-    requireMatch(windows.head_branch === RECOVERY.sourceTag && windows.run_attempt === 1 &&
-      windows.status === 'completed' && windows.conclusion === 'success', 'Historical Windows run did not match the recovery pin');
-  } else {
-    requireMatch(windows.head_branch === plan.tag && windows.run_attempt === plan.runAttempt, 'Unexpected Windows ref or attempt');
-  }
+  requireMatch(windows.head_branch === plan.tag && windows.run_attempt === plan.runAttempt, 'Unexpected Windows ref or attempt');
   const jobs = api(`${endpoint}/jobs?filter=all&per_page=100`, { pages: true }).flatMap(page => page.jobs);
   const artifacts = url => api(`${url}/artifacts?per_page=100`, { pages: true }).flatMap(page => page.artifacts);
   const source = { ...plan, runId: windowsRun, runAttempt: windows.run_attempt };
   successfulExecution(jobs, source, 'verify');
-  const selected = [selectArtifact(source, jobs, artifacts(endpoint), 'win-x64', plan.mode === 'recover')];
-  if (plan.mode === 'recover') return { selected, macNote: 'macOS was not part of the recovered Windows run.' };
+  const selected = [selectArtifact(source, jobs, artifacts(endpoint), 'win-x64')];
 
   const macEndpoint = `${runs}/${macResult?.runId}`;
   requireMatch(Number.isSafeInteger(macResult?.runId) && macResult.runId > 0, 'Missing macOS coordination result');
@@ -163,7 +137,6 @@ function verifyTag(api, plan) {
     requireMatch(object.type === 'commit' && object.sha === sha, 'CCGuard tag no longer points to the tested commit');
   };
   check(plan.tag, plan.sha);
-  if (plan.mode === 'recover') check(plan.ref, plan.workflowSha);
 }
 
 function publishRelease(api, plan, artifacts, directory, macNote) {
@@ -192,9 +165,7 @@ function publishRelease(api, plan, artifacts, directory, macNote) {
   });
   const checkRelease = row => requireMatch(row.tag_name === plan.tag && row.name === title
     && row.body === body && row.prerelease, 'Existing Release differs from the expected run, commit or digests');
-  const adopt = plan.mode === 'recover' && release.id === RECOVERY.draftId && release.draft === true &&
-    release.tag_name === plan.tag && release.target_commitish === plan.sha;
-  if (!adopt) checkRelease(release);
+  checkRelease(release);
   requireMatch(existing.length || release.draft, 'New CCGuard release was not created as a draft');
 
   const releaseEndpoint = `${endpoint}/${release.id}`;
@@ -233,7 +204,7 @@ function publishRelease(api, plan, artifacts, directory, macNote) {
   requireMatch(ready.length === artifacts.length && new Set(ready.map(asset => asset.name)).size === artifacts.length
     && ready.every(checkAsset), 'Draft is missing the verified Release assets');
   verifyTag(api, plan);
-  const published = api(releaseEndpoint, { method: 'PATCH', body: { ...(adopt ? { name: title, body } : {}), draft: false, prerelease: true, make_latest: 'false' } });
+  const published = api(releaseEndpoint, { method: 'PATCH', body: { draft: false, prerelease: true, make_latest: 'false' } });
   checkRelease(published);
   requireMatch(!published.draft, 'CCGuard Release is still a draft');
   return published.html_url;
@@ -243,14 +214,8 @@ async function main(command, directory) {
   const plan = releasePlan(process.env, require('../package.json').version);
   const output = line => fs.appendFileSync(process.env.GITHUB_OUTPUT, `${line}\n`);
   if (command === 'plan') {
-    if (plan.mode === 'recover') {
-      execFileSync('git', ['merge-base', '--is-ancestor', plan.sha, 'refs/remotes/origin/dev-local']);
-      const source = JSON.parse(execFileSync('git', ['show', `${plan.sha}:package.json`], { encoding: 'utf8' }));
-      requireMatch(source.version === plan.version, 'Recovery source version does not match the tag');
-    }
-    output(`mode=${plan.mode}\nprefix=${plan.prefix}`);
+    output(`prefix=${plan.prefix}`);
   } else if (command === 'wait-mac') {
-    requireMatch(plan.mode === 'build', 'Recovery does not run the Mac coordinator');
     const result = await waitForMac(plan, {
       api: gh, verifyTag: () => verifyTag(gh, plan), sleep: ms => new Promise(resolve => setTimeout(resolve, ms))
     });
@@ -275,7 +240,7 @@ async function main(command, directory) {
   }
 }
 
-module.exports = { releasePlan, selectArtifact, selectPackages, verifyDownloads, publishRelease, RECOVERY };
+module.exports = { releasePlan, selectArtifact, selectPackages, verifyDownloads, publishRelease };
 
 if (require.main === module) {
   main(process.argv[2], process.argv[3]).catch(error => {

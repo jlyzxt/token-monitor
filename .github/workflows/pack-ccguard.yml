@@ -2,7 +2,7 @@ name: Package CCGuard
 
 on:
   push:
-    tags: ['ccguard-v*', 'ccguard-recover-v0.116.0-r1', 'ccguard-recover-v0.116.0-r1-02']
+    tags: ['ccguard-v*']
 
 permissions:
   contents: read
@@ -15,7 +15,7 @@ env:
   NODE_24_VERSION: '^24.24.0'
 
 concurrency:
-  group: ccguard-release-${{ startsWith(github.ref_name, 'ccguard-recover-') && 'ccguard-v0.116.0-r1' || github.ref_name }}
+  group: ccguard-release-${{ github.ref_name }}
   cancel-in-progress: false
 
 jobs:
@@ -24,7 +24,6 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     outputs:
-      mode: ${{ steps.plan.outputs.mode }}
       prefix: ${{ steps.plan.outputs.prefix }}
     steps:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
@@ -41,12 +40,9 @@ jobs:
         run: |
           git merge-base --is-ancestor HEAD refs/remotes/origin/dev-local
           node scripts/publish-ccguard-release.js plan
-      - if: steps.plan.outputs.mode == 'build'
-        run: npm ci
-      - if: steps.plan.outputs.mode == 'build'
-        run: npm run lint
-      - if: steps.plan.outputs.mode == 'build'
-        run: |
+      - run: npm ci
+      - run: npm run lint
+      - run: |
           node --test tests/electron/claudeLocalQuota.test.js \
             tests/electron/windowsHubOnlyQuota.test.js \
             tests/shared/verifyVendoredTokscaleRelease.test.js \
@@ -56,7 +52,6 @@ jobs:
   windows:
     name: Package win-x64
     needs: verify
-    if: needs.verify.outputs.mode == 'build'
     runs-on: windows-latest
     timeout-minutes: 30
     env:
@@ -126,7 +121,6 @@ jobs:
   mac:
     name: Coordinate macOS attempts
     needs: verify
-    if: needs.verify.outputs.mode == 'build'
     permissions:
       contents: read
       actions: write
@@ -155,8 +149,7 @@ jobs:
       !cancelled() && github.repository == 'jlyzxt/token-monitor' &&
       github.event.created && !github.event.deleted &&
       needs.verify.result == 'success' &&
-      (needs.verify.outputs.mode == 'recover' && needs.windows.result == 'skipped' && needs.mac.result == 'skipped' ||
-       needs.verify.outputs.mode == 'build' && needs.windows.result == 'success' && needs.mac.result == 'success')
+      needs.windows.result == 'success' && needs.mac.result == 'success'
     permissions:
       contents: write
       actions: read
