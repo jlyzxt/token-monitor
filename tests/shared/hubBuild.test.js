@@ -359,6 +359,28 @@ test('known historical revisions must retain their canonical build ids', () => {
   }).status, 'unknown');
 });
 
+test('CCGuard 0.115 and upstream 0.116 Hub builds are recognized as older revisions', () => {
+  const core = registry.components.core.find(entry => entry.revision === 181);
+  assert.equal(core.buildId, 'sha256:7a340ffcc7e8bb851ba9afda3665ddec00d734a7db9fc1a5142e0aaa751f7be6');
+  for (const runtime of ['node-hub', 'cloudflare-worker']) {
+    const current = currentHubBuild(runtime);
+    const adapterRevision = runtime === 'node-hub' ? 25 : 31;
+    const adapter = registry.components[runtime].find(entry => entry.revision === adapterRevision);
+    const upstream = { ...current, coreRevision: 181, coreBuildId: core.buildId,
+      runtimeRevision: adapter.revision, runtimeBuildId: adapter.buildId };
+    const olderAdapter = registry.components[runtime].find(entry =>
+      entry.revision === (runtime === 'node-hub' ? 25 : 30));
+    const priorCcguard = { ...upstream, runtimeRevision: olderAdapter.revision, runtimeBuildId: olderAdapter.buildId,
+      coreBuildId: 'sha256:60214e2e15dfddf7f01e10ec90ae8d8be38eec7c0b3b32a1fe5cf8e6270cfb4e' };
+    assert.equal(compareHubBuild(current).status, 'current');
+    assert.equal(compareHubBuild(upstream).status, 'updateAvailable');
+    assert.equal(compareHubBuild(priorCcguard).status, 'updateAvailable');
+    assert.equal(compareHubBuild(priorCcguard, upstream).status, 'unknown');
+    assert.equal(compareHubBuild({ ...priorCcguard, coreRevision: 180 }).status, 'unknown');
+    assert.equal(compareHubBuild({ ...priorCcguard, coreBuildId: buildId('0') }).status, 'unknown');
+  }
+});
+
 test('mixed component directions are treated as unknown instead of suggesting a downgrade', () => {
   const current = currentHubBuild('node-hub');
   assert.equal(compareHubBuild({

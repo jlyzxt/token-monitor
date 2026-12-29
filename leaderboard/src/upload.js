@@ -1,7 +1,7 @@
 import { HttpError, readJson } from './http.js';
-import { loadPrices, priceRev } from './prices.js';
+import { priceQuery, priceRev } from './prices.js';
 import { holdFor, reviewReasons } from './review.js';
-import { MAX_SOURCES, addDays, addSummaries, localDay, mergeRows, parseUpload, saysLess, summarize, weekStart } from './usage.js';
+import { MAX_SOURCES, addDays, addSummaries, boardHighlights, localDay, mergeRows, parseUpload, saysLess, summarize, weekStart } from './usage.js';
 
 export const DEFAULT_INTERVAL = 300;
 const MAX_BODY_BYTES = 4 * 1024 * 1024;
@@ -14,11 +14,6 @@ const LOG_ENTRIES = MAX_ACCOUNT_PER_HOUR;
 const MAX_REASONS = 50;
 const OLD_DAY = 7;
 const HOUR_MS = 3_600_000;
-
-export async function uploadInterval(db) {
-  const row = await db.prepare("SELECT value FROM meta WHERE key = 'interval'").first();
-  return Number(row?.value) || DEFAULT_INTERVAL;
-}
 
 function checkSpacing(log, tag, now) {
   const own = log.filter(entry => entry[1] === tag);
@@ -51,7 +46,10 @@ export function accountFigures(byMonth, merged, months, today) {
   const week = summarize([...merged].filter(([date]) => date >= monday && date < nextMonday).map(([, value]) => value));
   const all = addSummaries(Object.values(next));
   const current = next[month] || summarize([]);
-  const figures = { by_month: JSON.stringify(next), recent: JSON.stringify({ day, week, ahead }), price_rev: priceRev() };
+  // Key the month by local date so a rollover cannot serve last month's tools.
+  const board = { day: boardHighlights(day), week: boardHighlights(week), [month]: boardHighlights(current), all: boardHighlights(all) };
+  const recent = JSON.stringify({ day, week, ahead, all: { c: all.c, m: all.m }, board });
+  const figures = { by_month: JSON.stringify(next), recent, price_rev: priceRev() };
   for (const [prefix, key, { t }] of [['day', today, day], ['week', monday, week], ['month', month, current], ['all', null, all]]) {
     if (key) figures[`${prefix}_key`] = key;
     [figures[`${prefix}_t`], figures[`${prefix}_c`], , figures[`${prefix}_u`]] = t;
@@ -74,11 +72,23 @@ export const isRaceLost = (error) => /NOT NULL constraint failed: accounts\.rev/
 const tokensOf = (day) => day ? Object.values(day[1]).reduce((sum, row) => sum + row[0], 0) : 0;
 
 async function store(db, key, upload, now) {
-  const [accounts, keys] = await db.batch([
-    db.prepare(`SELECT id, rev, price_rev, status, reasons, cleared, by_month, all_time, upload_log, uploads_day, uploads_n, show_live, left_out
+  // Batch current totals with the account read. A key's device can change
+  // after authentication, so only this snapshot can authorize backfills.
+  const today = localDay(now, upload.offset);
+  // A device further east can already hold days up to two dates ahead of this one.
+  const months = new Set([today, weekStart(today), addDays(today, 2)].map(date => date.slice(0, 7)));
+  const readMonths = selected => db.prepare(`SELECT source, month, data FROM usage
+    WHERE account_id = ? AND month IN (SELECT value FROM json_each(?))`).bind(key.account_id, JSON.stringify([...selected]));
+  const catalogue = priceQuery(db);
+  const [accounts, keys, prices, { results }, { results: devices }] = await db.batch([
+    db.prepare(`SELECT id, rev, price_rev, status, reasons, cleared, by_month, all_time, upload_log, uploads_day, uploads_n, show_live, left_out,
+      (SELECT value FROM meta WHERE key = 'interval') AS interval
       FROM accounts WHERE id = ?`).bind(key.account_id),
     // Without keys no App has used yet: that device may never have received its own.
-    db.prepare("SELECT hash, source FROM keys WHERE account_id = ? AND choice = ''").bind(key.account_id)
+    db.prepare("SELECT hash, source FROM keys WHERE account_id = ? AND choice = ''").bind(key.account_id),
+    catalogue.statement,
+    readMonths(months),
+    db.prepare('SELECT source, sum(length(data)) AS chars FROM usage WHERE account_id = ? GROUP BY source').bind(key.account_id)
   ]);
   const account = accounts.results[0];
   const own = keys.results.find(row => row.hash === key.hash)?.source;
@@ -90,17 +100,17 @@ async function store(db, key, upload, now) {
   const ignored = new Set([...signedIn, ...leftOut]);
   const sources = [...upload.sources].filter(([source]) => source === own || !ignored.has(source));
 
-  const today = localDay(now, upload.offset);
-  const touched = new Set(sources.flatMap(([, days]) => [...days.keys()].map(date => date.slice(0, 7))));
-  // The month before gives a sudden jump early in a month something to be compared with.
-  const lastMonth = addDays(`${today.slice(0, 7)}-01`, -1).slice(0, 7);
-  // A device further east can already hold days up to two dates ahead of this one.
-  const months = [...new Set([...touched, ...[today, weekStart(today), addDays(today, 2)].map(date => date.slice(0, 7)), lastMonth])];
-  const [{ results }, { results: devices }] = await db.batch([
-    db.prepare(`SELECT source, month, data FROM usage
-      WHERE account_id = ? AND month IN (${months.map(() => '?').join(',')})`).bind(account.id, ...months),
-    db.prepare('SELECT source, sum(length(data)) AS chars FROM usage WHERE account_id = ? GROUP BY source').bind(account.id)
-  ]);
+  // Only backfills outside the current totals need another read.
+  const extra = new Set();
+  for (const [, days] of sources) for (const date of days.keys()) {
+    const month = date.slice(0, 7);
+    if (!months.has(month)) extra.add(month);
+  }
+  if (extra.size) {
+    results.push(...(await readMonths(extra).all()).results);
+    for (const month of extra) months.add(month);
+  }
+  catalogue.apply(prices.results[0]);
   const rows = parseRows(results);
 
   const changedRows = new Set();
@@ -129,7 +139,8 @@ async function store(db, key, upload, now) {
       }
     }
   }
-  if (!changedRows.size) return { changedDays: 0, status: account.status, leftOut, signedIn };
+  const nextUploadAfter = Number(account.interval) || DEFAULT_INTERVAL;
+  if (!changedRows.size) return { changedDays: 0, status: account.status, leftOut, signedIn, nextUploadAfter };
 
   const log = JSON.parse(account.upload_log);
   const tag = own.slice(0, 8);
@@ -145,7 +156,8 @@ async function store(db, key, upload, now) {
 
   const merged = mergeRows(rows);
   const changedMonths = new Set([...changedDates].map(date => date.slice(0, 7)));
-  const figures = accountFigures(JSON.parse(account.by_month), merged, changedMonths, today);
+  const byMonth = JSON.parse(account.by_month);
+  const figures = accountFigures(byMonth, merged, changedMonths, today);
 
   const allTime = JSON.parse(account.all_time);
   for (const [source] of sources) {
@@ -153,11 +165,21 @@ async function store(db, key, upload, now) {
     else delete allTime[source];
   }
 
-  const reasons = holdFor(JSON.parse(account.reasons), JSON.parse(account.cleared),
-    reviewReasons({ merged, changed: changedDates, rewritten, today, total: figures.all_t }));
+  const found = await reviewReasons({
+    merged, changed: changedDates, rewritten, today, total: figures.all_t,
+    missingMonths: Object.keys(byMonth).filter(month => !months.has(month) && byMonth[month].t[0] > 0),
+    async readMonth(month) {
+      const { results } = await db.prepare('SELECT source, month, data FROM usage WHERE account_id = ? AND month = ?')
+        .bind(account.id, month).all();
+      return mergeRows(parseRows(results));
+    }
+  });
+  const reasons = holdFor(JSON.parse(account.reasons), JSON.parse(account.cleared), found);
   const status = account.status === 'ok' && reasons.length ? 'review' : account.status;
 
-  const utcDay = localDay(now, 0);
+  // Another device may have rolled the counter forward while this upload was in flight.
+  const requestDay = localDay(now, 0);
+  const utcDay = account.uploads_day > requestDay ? account.uploads_day : requestDay;
   const usedToday = changedDates.has(today);
   const topTool = Object.entries(merged.get(today)?.[0] || {}).sort((a, b) => b[1][0] - a[1][0])[0]?.[0] || '';
   const [{ meta }] = await db.batch([
@@ -180,17 +202,15 @@ async function store(db, key, upload, now) {
       .bind(account.id, source, month, text))
   ]);
   if (!meta.changes) throw new HttpError(401, 'signed_out');
-  return { changedDays: changedDates.size, status, leftOut, signedIn };
+  return { changedDays: changedDates.size, status, leftOut, signedIn, nextUploadAfter };
 }
 
 export async function handleUpload(request, env, key, now) {
   const db = env.LEADERBOARD;
   const upload = parseUpload(await readJson(request, MAX_BODY_BYTES), now);
-  await loadPrices(db);
   for (let attempt = 1; ; attempt += 1) {
     try {
-      const result = await store(db, key, upload, now);
-      return { ...result, nextUploadAfter: await uploadInterval(db) };
+      return await store(db, key, upload, now);
     } catch (error) {
       if (!isRaceLost(error)) throw error;
       if (attempt === 4) throw new HttpError(503, 'busy', { retryAfter: 30 });

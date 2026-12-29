@@ -3,6 +3,10 @@
 const registry = require('./hubBuildRegistry.json');
 const { currentHubBuild, normalizeRuntime } = require('./hubBuildIdentity');
 
+// CCGuard 0.115 shipped core revision 181 before upstream registered its own.
+// Accept that exact historical build for updates while keeping the registry canonical.
+const CCGUARD_0115_CORE_BUILD_ID = 'sha256:60214e2e15dfddf7f01e10ec90ae8d8be38eec7c0b3b32a1fe5cf8e6270cfb4e';
+
 function finiteRevision(value) {
   const revision = Number(value);
   return Number.isInteger(revision) && revision > 0 ? revision : null;
@@ -21,8 +25,9 @@ function entryForRevision(component, revision) {
 
 function knownRevisionMatches(component, revision, buildId, expectedRevision) {
   const entry = entryForRevision(component, revision);
-  if (entry) return entry.buildId === buildId;
-  return revision > expectedRevision;
+  if (!entry) return revision > expectedRevision;
+  return entry.buildId === buildId
+    || (component === 'core' && revision === 181 && revision < expectedRevision && buildId === CCGUARD_0115_CORE_BUILD_ID);
 }
 
 function compareHubBuild(remoteBuild, expectedBuild = null) {

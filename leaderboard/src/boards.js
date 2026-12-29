@@ -10,12 +10,14 @@ export const PERIODS = ['day', 'week', 'month', 'all'];
 export const SORTS = ['tokens', 'cost'];
 // Slots in rank_index are in this order. Zero means absent from that ranking.
 export const rankSlot = (sort, period) => SORTS.indexOf(sort) * PERIODS.length + PERIODS.indexOf(period);
-export const BOARD_FORMAT = 'indexed-v1';
+export const BOARD_FORMAT = 'indexed-v2';
 const SCAN_PAGE = 5000;
-// Keep each ranking and the daily trend bindings well below D1's 2 MB per value.
-export const PART_SIZE = 5000;
+// Bound the transfer for a 50-place page without writing a D1 row per page.
+export const PART_SIZE = 1000;
+export const PAGE = 50;
 // Small enough for a page of the longest summaries: D1 answers at most 50 MB at once.
 const MIX_PAGE = 100;
+const MIX_INTERVAL_MINUTES = 5;
 const REFRESH_PER_RUN = 100;
 const HOUR_MS = 3_600_000;
 const DAY_MS = 86_400_000;
@@ -25,14 +27,16 @@ const ROWS_PER_UPLOAD = 3;
 // Doubling keeps a stretched interval above the point where it would relax again.
 const INTERVALS = [DEFAULT_INTERVAL, 600, 1200, 2400, 4800];
 
-// Figures of a period, or zeros when the account's last upload belongs to an earlier one.
-function figuresFor(row, period, now) {
-  if (period !== 'all') {
-    const today = localDay(now, row.utc_offset);
-    const current = { day: today, week: weekStart(today), month: today.slice(0, 7) }[period];
-    if (row[`${period}_key`] !== current) return [0, 0, 0];
-  }
-  return ['t', 'c', 'u'].map(suffix => row[`${period}_${suffix}`]);
+// Accounts in the same time zone use the same calendar throughout a build.
+function calendarAt(now) {
+  const offsets = new Map();
+  return offset => {
+    if (!offsets.has(offset)) {
+      const day = localDay(now, offset);
+      offsets.set(offset, { day, week: weekStart(day), month: day.slice(0, 7) });
+    }
+    return offsets.get(offset);
+  };
 }
 
 // Trends exist for the month and for all time, by each figure people are ranked by.
@@ -58,9 +62,15 @@ function writeRanking(db, period, sort, now, entries, writes) {
     const column = position => part.map(entry => entry.figures[position]);
     const ids = part.map(entry => entry.id);
     part.forEach((entry, i) => { entry.ranks[slot] = start + i + 1; });
-    writes.push(putBoard(db, `${period}:${start}`, sort, now, {
+    const data = {
       ids, t: column(0), c: column(1), u: column(2), prev: part.map(entry => Number(entry.previous[before]) || 0)
-    }));
+    };
+    // The first page is served most often. Keep its small projection in the
+    // same write as the full part. Identity and visibility stay in accounts.
+    if (start === 0 && part.length > PAGE) {
+      data.front = Object.fromEntries(Object.entries(data).map(([key, values]) => [key, values.slice(0, PAGE)]));
+    }
+    writes.push(putBoard(db, `${period}:${start}`, sort, now, data));
   }
   // Only discard parts left over from a longer ranking, even if rebuilt at the same time.
   writes.push(db.prepare(`DELETE FROM boards WHERE sort = ? AND key GLOB ?
@@ -99,27 +109,31 @@ const putBoard = (db, key, sort, now, data) => db.prepare(`INSERT INTO boards (k
 const putMeta = (db, key, value) => db.prepare(`INSERT INTO meta (key, value) VALUES (?, ?)
   ON CONFLICT (key) DO UPDATE SET value = excluded.value`).bind(key, String(value));
 
-async function scan(db, columns, pageSize, visit) {
+async function scan(db, columns, pageSize, visit, ...args) {
   for (let after = 0; ;) {
-    const { results } = await db.prepare(`SELECT id, ${columns} FROM accounts WHERE id > ? ORDER BY id LIMIT ${pageSize}`)
-      .bind(after).all();
+    const { results } = await db.prepare(`SELECT id, ${columns} FROM accounts WHERE id > ?1 ORDER BY id LIMIT ${pageSize}`)
+      .bind(after, ...args).all();
     results.forEach(visit);
     if (results.length < pageSize) return;
     after = results.at(-1).id;
   }
 }
 
-// Stretches the upload interval as the day's projected writes near the plan's limit.
-export function chooseInterval(current, uploadsToday, dayFraction, budget) {
-  const load = uploadsToday * ROWS_PER_UPLOAD / Math.max(dayFraction, 0.1) / budget;
+// Use projected upload writes as a proxy for CPU and request volume.
+export function chooseInterval(current, uploads, elapsedDays, budget) {
+  const load = uploads * ROWS_PER_UPLOAD / elapsedDays / budget;
   const step = Math.max(0, INTERVALS.indexOf(current));
   if (load >= 0.7) return INTERVALS[Math.min(step + 1, INTERVALS.length - 1)];
   if (load < 0.3) return INTERVALS[Math.max(step - 1, 0)];
   return INTERVALS[step];
 }
 
-// Tools and models people use, per period. Rebuilt hourly: it parses every account.
-async function buildMixes(db, now) {
+// ?2 is the request or publication time in Unix seconds. Each account rolls
+// over at local midnight even if no device has uploaded in the new month.
+export const MONTH_MIX = `json_extract(by_month, strftime('$."%Y-%m"', ?2 + utc_offset * 60, 'unixepoch'))`;
+
+// Tools and models people use, per period. Read the larger summaries in small pages.
+async function buildMixes(db, now, calendar) {
   const mixes = Object.fromEntries(PERIODS.map(period => [period, { tools: {}, models: {} }]));
   const add = (rows, source) => {
     for (const [name, [tokens, cost]] of Object.entries(source)) {
@@ -130,23 +144,26 @@ async function buildMixes(db, now) {
       row[2] += 1;
     }
   };
-  await scan(db, 'status, utc_offset, day_key, week_key, month_key, by_month, recent', MIX_PAGE, (row) => {
+  // Older accounts acquire the all-time mix with their next update.
+  await scan(db, `status, utc_offset, day_key, week_key, json_remove(recent, '$.board') AS recent,
+    CASE WHEN json_type(recent, '$.all') IS NULL THEN by_month
+      ELSE ${MONTH_MIX} END AS monthly`, MIX_PAGE, (row) => {
     if (row.status !== 'ok') return;
-    const byMonth = JSON.parse(row.by_month);
+    const monthly = JSON.parse(row.monthly);
     const recent = JSON.parse(row.recent);
-    const today = localDay(now, row.utc_offset);
+    const { day, week, month } = calendar(row.utc_offset);
     const summaries = {
-      day: row.day_key === today && recent.day,
-      week: row.week_key === weekStart(today) && recent.week,
-      month: byMonth[today.slice(0, 7)],
-      all: addSummaries(Object.values(byMonth))
+      day: row.day_key === day && recent.day,
+      week: row.week_key === week && recent.week,
+      month: recent.all ? monthly : monthly[month],
+      all: recent.all || addSummaries(Object.values(monthly))
     };
     for (const period of PERIODS) {
       if (!summaries[period]) continue;
       add(mixes[period].tools, summaries[period].c);
       add(mixes[period].models, summaries[period].m);
     }
-  });
+  }, Math.floor(now / 1000));
   return PERIODS.flatMap(period => ['tools', 'models'].map(kind => putBoard(db, period, kind, now,
     // What has no public name is many things at once, so it has no place among the others.
     byTokens(mixes[period][kind]).slice(0, 100).sort(([a], [b]) => (a === OTHER) - (b === OTHER))
@@ -184,23 +201,36 @@ export async function rebuildBoards(env, now) {
   const rev = priceRev();
   const meta = Object.fromEntries((await db.prepare('SELECT key, value FROM meta').all()).results
     .map(row => [row.key, row.value]));
-  const utcDay = localDay(now, 0);
+  const calendar = calendarAt(now);
+  const utcDay = calendar(0).day;
 
   const entries = Object.fromEntries(PERIODS.map(period => [period, []]));
   const index = [];
   const outdated = [];
+  const lastHour = Number(meta.hourly_at) || 0;
+  let sampleUploads = now - lastHour >= HOUR_MS;
   let uploadsToday = 0;
-  await scan(db, `status, utc_offset, day_key, week_key, month_key, price_rev, uploads_day, uploads_n, substr(trend, -${NEWEST_CHARS}) AS newest, json_extract(recent, '$.ahead') AS ahead,
+  await scan(db, `status, utc_offset, day_key, week_key, month_key, price_rev, ${sampleUploads ? 'uploads_day, uploads_n,' : ''}
+    substr(trend, -${NEWEST_CHARS}) AS newest, json_extract(recent, '$.ahead') AS ahead,
     ${PERIODS.flatMap(period => ['t', 'c', 'u'].map(suffix => `${period}_${suffix}`)).join(', ')}`,
   SCAN_PAGE, (row) => {
-    if (row.uploads_day === utcDay) uploadsToday += row.uploads_n;
-    const newDay = row.ahead && row.day_key !== localDay(now, row.utc_offset);
+    if (sampleUploads) {
+      // A new-day upload has already replaced this counter. Retry sampling on the next tick.
+      if (row.uploads_day > utcDay) sampleUploads = false;
+      else if (row.uploads_day === utcDay) uploadsToday += row.uploads_n;
+    }
+    const current = calendar(row.utc_offset);
+    const newDay = row.ahead && row.day_key !== current.day;
     if ((row.price_rev !== rev || newDay) && row.all_t && outdated.length < REFRESH_PER_RUN) outdated.push(row.id);
     if (row.status !== 'ok') return;
     const ranks = Array(SORTS.length * PERIODS.length).fill(0);
     index.push([row.id, ranks]);
     const previous = lastRanks(row.newest);
-    for (const period of PERIODS) entries[period].push({ id: row.id, ranks, previous, figures: figuresFor(row, period, now) });
+    for (const period of PERIODS) {
+      if (period !== 'all' && row[`${period}_key`] !== current[period]) continue;
+      const figures = [row[`${period}_t`], row[`${period}_c`], row[`${period}_u`]];
+      if (figures[0] || figures[1]) entries[period].push({ id: row.id, ranks, previous, figures });
+    }
   });
 
   // Discard incompatible rankings in the publication batch. A different writer
@@ -215,14 +245,32 @@ export async function rebuildBoards(env, now) {
     delete entries[period];
   }
 
-  const interval = chooseInterval(Number(meta.interval) || DEFAULT_INTERVAL, uploadsToday,
-    (now % DAY_MS) / DAY_MS, Number(env.DAILY_WRITE_BUDGET) || 600_000);
+  // Count cron minutes so a few seconds of scheduling jitter cannot skip the fifth tick.
+  const minute = Math.floor(now / 60_000);
+  if (!meta.mix_minute || minute - Number(meta.mix_minute) >= MIX_INTERVAL_MINUTES) {
+    try {
+      const mixes = await buildMixes(db, now, calendar);
+      writes.push(...mixes, putMeta(db, 'mix_minute', minute));
+    } catch (error) {
+      // Keep the last successful minute so the next tick retries the totals.
+      console.error('Totals by tool and model failed:', error);
+    }
+  }
+
   // Step at most hourly so one busy moment does not jump to the longest interval.
-  const hourly = now - (Number(meta.hourly_at) || 0) >= HOUR_MS;
-  if (hourly) {
-    // The totals of an hour ago are better than no new ranking.
-    const mixes = await buildMixes(db, now).catch((error) => { console.error('Totals by tool and model failed:', error); return []; });
-    writes.push(...mixes, putMeta(db, 'interval', interval), putMeta(db, 'hourly_at', now));
+  if (sampleUploads) {
+    // Older Workers update hourly_at alone. Daily counters reset at UTC midnight.
+    const previous = meta.hourly_sample && JSON.parse(meta.hourly_sample);
+    const removals = Number(meta.removals) || 0;
+    let interval = Number(meta.interval) || DEFAULT_INTERVAL;
+    if (previous?.at === lastHour && localDay(lastHour, 0) === utcDay) {
+      const next = chooseInterval(interval, uploadsToday - previous.uploads,
+        (now - lastHour) / DAY_MS, Number(env.DAILY_WRITE_BUDGET) || 600_000);
+      // Deletions can only lower the delta. It can still prove a busy hour, never a quiet one.
+      if (next > interval || previous.removals === removals) interval = next;
+    }
+    writes.push(putMeta(db, 'interval', interval), putMeta(db, 'hourly_at', now),
+      putMeta(db, 'hourly_sample', JSON.stringify({ at: now, uploads: uploadsToday, removals })));
   }
 
   const daily = meta.trend_day !== utcDay;
@@ -263,10 +311,12 @@ export function removeFromBoards(db, id) {
           ELSE first_id END
       WHERE first_id = (SELECT max(first_id) FROM rank_index WHERE first_id <= ?1)`).bind(id),
     db.prepare("DELETE FROM rank_index WHERE first_id = ? AND ranks = jsonb('{}')").bind(id),
+    // Discard the projection along with any edit to its part. Readers can
+    // slice the full part until the next scheduled publication.
     db.prepare(`UPDATE boards SET people = people - 1,
         tokens = tokens - json_extract(data, '$.t[' || found.place || ']'),
         cost = cost - json_extract(data, '$.c[' || found.place || ']'),
-        data = json_remove(data, ${columns})
+        data = json_remove(data, '$.front', ${columns})
       FROM (SELECT boards.key AS period, boards.sort AS kind, ids.key AS place FROM boards, json_each(boards.data, '$.ids') AS ids
         WHERE boards.sort IN ('tokens', 'cost') AND ids.value = ?) AS found
       WHERE boards.key = found.period AND boards.sort = found.kind`).bind(id)
