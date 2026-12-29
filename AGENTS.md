@@ -160,7 +160,7 @@ GitHub 要求 `workflow_dispatch` 的工作流存在于默认分支。此 fork �
 
 - **Mac Apple Silicon:** `npm run pack:mac:ccguard`。输出 `dist/ccguard/mac-arm64/Token Monitor CCGuard.app`，本地 ad-hoc 签名，不是公证发行包。用 `codesign --verify --deep --strict` 和实际 App 的 `CFBundleShortVersionString` 检查产物。可用 `TOKEN_MONITOR_CCGUARD_ELECTRON_DIST` 指向与锁定版本一致的已验证 Electron arm64 ZIP。
 - **Windows x64:** 在具备 Windows 打包工具（包括 `csc.exe`）的 Windows 环境运行 `npm run pack:win:ccguard`（保留别名 `pack:win:hub-quota-test`）。只生成绿色目录版 `dist/ccguard/win-unpacked`（并自动尝试重置 NTFS 完整性级别为 `Medium`）。退出旧程序后将旧目录改名备份，再把完整新目录放到原路径，避免残留旧文件。保留数据目录，不覆盖官方安装。
-- **协作分工：** Hermes 仅做定时检查官方稳定版本并通知；旧定时任务尚未切换，复杂自动修复、自动登录、自动推送候选已暂停，不部署。Dot 负责后续安排，复杂合并冲突和代码验证交 Codex；通过完整验收且获得授权后，正常推送个人 fork 的 `dev-local` 及唯一语义标签，由 GitHub Actions 构建和发布。发生合并、验证或标签冲突立即报告，不强推、不发布旧包。
+- **协作分工：** Hermes 每天北京时间 22:00 仅检查官方稳定版本与本地 dev-local 的 package.json 版本；上游有新版本才通知，同版本或更旧时静默，检查失败报告错误。2026-12-29 已切换原任务至只读脚本，不自动合并、修复、构建、登录、推送或发布。Dot 负责后续安排，复杂合并冲突和代码验证交 Codex；通过完整验收且获得授权后，正常推送个人 fork 的 `dev-local` 及唯一语义标签，由 GitHub Actions 构建和发布。发生合并、验证或标签冲突立即报告，不强推、不发布旧包。
 - **构建结果：** 按语义标签及同一源 SHA 跟踪两条 Actions 记录，只报告实际验证状态、发布链接及 SHA256。不手动重跑已成功的 Windows，不自动安装或替换应用，不重启 Hub。
 - **人工替换 Mac 包:** 先备份并正常退出 App，再只替换 App，保留数据目录。确认显示版本、Mac Hub 恢复、Windows 收到新数据、新鲜 CCGuard 快照进入 Claude 原生额度卡片，以及 Mac CCGuard 与 Windows WSL 双向 Claude 额度同步正常。
 
