@@ -136,25 +136,32 @@ node --test tests/electron/claudeLocalQuota.test.js tests/electron/windowsHubOnl
 
 #### CCGuard 云端打包
 
-仅在明确要求云端打包时触发。提交或推送分支的授权不包括触发打包。首次使用时，确认 [Fork 的 Actions](https://github.com/jlyzxt/token-monitor/actions) 已启用，目标提交已推到 `dev-local`，默认打分支最新提交和双端，并包含[打包工作流](.github/workflows/pack-ccguard.yml)。新建并单独推送 `ccguard-YYYYMMDD-NN` 标签打双端，末尾加 `-mac` 或 `-win` 只打对应平台。每天从 `01` 起跨平台递增，保留旧标签。
+用 `ccguard-v<上游稳定版本>-r<本地修订号>` 标记交付，例如 `ccguard-v0.116.0-r1`。版本必须与待发提交的 `package.json` 一致，同一版本从 `r1` 起递增。每个标签固定一个 `dev-local` 提交，两个平台的 ZIP 都来自该 SHA。普通分支推送不会启动 CCGuard 构建。通常由用户明确要求后单独推送标签。Hermes 在下述限定范围内可自动触发。
 
 ```sh
 git fetch origin dev-local
 git log -1 --oneline origin/dev-local
-git ls-remote --tags --refs origin 'ccguard-20261222-*'
-# 示例，按实际日期和下一个可用序号修改
-tag=ccguard-20261222-01
-git tag "$tag" origin/dev-local
+git ls-remote --tags --refs origin 'ccguard-v0.116.0-r*'
+# 示例。按经完整验证的提交、实际版本和下一个可用修订号修改
+tag=ccguard-v0.116.0-r1
+git tag "$tag" <verified-sha>
 git push origin "refs/tags/$tag"
 ```
 
-双端都通过后，同一标签会生成专用 [GitHub 预发布](https://github.com/jlyzxt/token-monitor/releases)。从该页面下载对应平台的 ZIP，用 Mac 的 `shasum -a 256` 或 Windows 的 `Get-FileHash` 核对发布说明中的 SHA256。单端失败可单独重跑，发布会使用各平台实际通过的构建。单端标签仅在 [Actions](https://github.com/jlyzxt/token-monitor/actions) 提供 ZIP，双端运行也保留 14 天的临时 Artifacts。预发布不设为 Latest，App 仍须手动替换。标签指向的提交决定包内代码，应用版本号可能相同。
+启用 fork 的 Actions 后，从 [Actions](https://github.com/jlyzxt/token-monitor/actions) 按标签跟踪[公共验证、Windows 和发布](.github/workflows/pack-ccguard.yml)，以及[独立的 macOS 运行](.github/workflows/pack-ccguard-mac.yml)。Windows 和 Mac 各自在云端构建。公共验证或 Windows 失败时停止发布。Mac 最多三次（含首次），只重试 Mac。Ubuntu 协调任务在观察到同标签、同 SHA 的 Mac 运行后，对每次尝试最多等待 10 分钟分配 runner。排队超时会取消该 Mac 运行，等 GitHub 确认结束后再计为一次失败。已分配 runner 的尝试有 30 分钟执行限制。日志分别记录 runner 未启动、构建及签名、解包验签等阶段。协调任务启动后最多等待 5 分钟发现 Mac 运行，取消或重试各等待 GitHub 确认最多 2 分钟，协调总预算为 140 分钟。如果协调任务本身一直在排队，Hermes 应报告未启动，可按原 run ID 继续跟踪。平台未确认终态、协调器或 API 失败时停止发布，不能用超时推定三次失败。
+
+两端通过时，发布同一个 GitHub 预发布 `Token Monitor CCGuard v<version>-rN`，包含 `Token-Monitor-CCGuard-v<version>-rN-win-x64.zip` 和 `Token-Monitor-CCGuard-v<version>-rN-mac-arm64.zip`。Windows 通过且 Mac 三次均有终态失败时，只发布 Windows，说明各次 Mac 失败原因。可另行手动打 Mac 包。发布任务按具体 run、attempt、已通过任务和 SHA 校验产物，云端按 Artifact ID 下载并复核 SHA256。校验完成才公开草稿，已经公开的资产不会被覆盖。预发布不设为 Latest，临时 Artifacts 保留 14 天。
+
+GitHub 要求 `workflow_dispatch` 的工作流存在于默认分支。此 fork 在 `dev-local` 维护工作流，触发方式是推送上面的语义标签。`main` 保持跟踪上游。新流程不再使用日期标签和平台后缀。已有标签的历史运行仍使用原提交上的工作流，旧标签迁移和旧产物发布是各自独立的授权操作。
+
+**一次性恢复 0.116.0-r1**。确认语义标签仍指向 `8b99dd1255249102162455e44f12fb6a220760bf`，旧 Windows run `52483000119` 的 Artifact `18127194247` 未过期。经单独授权后，把包含本恢复流程、已验证且已推到 `dev-local` 的提交标记为 `ccguard-recover-v0.116.0-r1`，单独推送这个控制标签。它只触发云端验证和发布已固定的 Windows Artifact，到原语义标签发布。原语义标签和 Release 的产物来源仍是 `8b99dd12`。仅允许接续固定 ID `502117952` 的草稿（草稿须已关联该语义标签且目标为源 SHA），发现额外或不匹配的已上传附件立即停止。审批、迁移和已发布资产不由恢复流程处理。此入口完成交付后应移除。
 
 #### 本地打包与手动替换
 
 - **Mac Apple Silicon:** `npm run pack:mac:ccguard`。输出 `dist/ccguard/mac-arm64/Token Monitor CCGuard.app`，本地 ad-hoc 签名，不是公证发行包。用 `codesign --verify --deep --strict` 和实际 App 的 `CFBundleShortVersionString` 检查产物。可用 `TOKEN_MONITOR_CCGUARD_ELECTRON_DIST` 指向与锁定版本一致的已验证 Electron arm64 ZIP。
 - **Windows x64:** 在具备 Windows 打包工具（包括 `csc.exe`）的 Windows 环境运行 `npm run pack:win:ccguard`（保留别名 `pack:win:hub-quota-test`）。只生成绿色目录版 `dist/ccguard/win-unpacked`（并自动尝试重置 NTFS 完整性级别为 `Medium`）。退出旧程序后将旧目录改名备份，再把完整新目录放到原路径，避免残留旧文件。保留数据目录，不覆盖官方安装。
-- **Hermes:** 本机定时检查官方稳定发布，以本地 `dev-local` 最新提交和官方发布标签在隔离目录合并，先回归再打 Mac 包。出现冲突、测试失败、签名失败或版本不符就停止，不交付旧包。只通知产物位置，不推送、不自动安装、不重启 Hub。它按官方版本检查，不会因同版本新增提交自动重打；定时脚本不在此仓库。上游 README 和各翻译保留官方内容，fork 的维护约定集中在此节。
+- **Hermes** 定时检查官方稳定版本，在隔离目录合并到 `dev-local` 基线。低风险且能明确验证的冲突可确定性处理，涉及行为语义的冲突交 Sol。只有完整验收通过，且 fork、分支、远端基线、提交及版本均已核对，才获准自动提交并快进推送到 `jlyzxt/token-monitor` 的 `dev-local`，再推送对应的唯一语义标签，由 GitHub Actions 公开预发布。发生合并、验证、基线或标签冲突立即停止并报告，不强推、不发布旧包。自动化不安装、不替换应用、不重启 Hub。
+- **Hermes 的云端交接** 用语义标签和同一源 SHA 定位两条 Actions 记录。等待发布任务给出终态，报告 run ID、Mac 各运行 attempt、Release 链接、各资产平台和 SHA256。若 Actions、公共验证或 Windows 不成功，保留已获取的证据并报告阻塞。Mac 队列监控与有界重试由上述 Ubuntu 任务负责，Hermes 不重复启动构建，也不把缺少运行记录当成成功。
 - **人工替换 Mac 包:** 先备份并正常退出 App，再只替换 App，保留数据目录。确认显示版本、Mac Hub 恢复、Windows 收到新数据、新鲜 CCGuard 快照进入 Claude 原生额度卡片，以及 Mac CCGuard 与 Windows WSL 双向 Claude 额度同步正常。
 
 上游技术参考：[架构](docs/architecture.md)、[Hub 同步](docs/architecture/hub-sync.md)、[额度刷新](docs/architecture/limits.md)、[测试](docs/testing.md)、[许可证](LICENSE)。

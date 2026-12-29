@@ -1,0 +1,73 @@
+name: Package CCGuard macOS
+
+on:
+  push:
+    tags: ['ccguard-v*']
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  NODE_24_VERSION: '^24.24.0'
+
+jobs:
+  mac:
+    name: Package mac-arm64
+    if: ${{ github.repository == 'jlyzxt/token-monitor' && github.event.created && !github.event.deleted && github.run_attempt <= 3 }}
+    runs-on: macos-26
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: ${{ env.NODE_24_VERSION }}
+          cache: npm
+      - name: Validate tag, version and dev-local history
+        id: plan
+        run: |
+          git merge-base --is-ancestor HEAD refs/remotes/origin/dev-local
+          node scripts/publish-ccguard-release.js plan
+      - run: npm ci
+      - name: Build and sign macOS arm64
+        run: npm run pack:mac:ccguard
+      - name: Verify archived macOS app
+        env:
+          ZIP_FILE: ${{ steps.plan.outputs.prefix }}-mac-arm64-a${{ github.run_attempt }}.zip
+        run: |
+          app="Token Monitor CCGuard.app"
+          ditto -c -k --sequesterRsrc --keepParent "dist/ccguard/mac-arm64/$app" "$ZIP_FILE"
+          out=$(mktemp -d)
+          ditto -x -k "$ZIP_FILE" "$out"
+          plist="$out/$app/Contents/Info.plist"
+          test "$(plutil -extract CFBundleShortVersionString raw "$plist")" = "$(node -p "require('./package.json').version")"
+          test "$(plutil -extract CFBundleIdentifier raw "$plist")" = com.javis.tokenmonitor.ccguard
+          exe=$(plutil -extract CFBundleExecutable raw "$plist")
+          test "$(lipo -archs "$out/$app/Contents/MacOS/$exe")" = arm64
+          codesign --verify --deep --strict "$out/$app"
+      - id: upload
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          path: ${{ steps.plan.outputs.prefix }}-mac-arm64-a${{ github.run_attempt }}.zip
+          archive: false
+          retention-days: 14
+          if-no-files-found: error
+      - name: Download and checksum
+        env:
+          ZIP_FILE: ${{ steps.plan.outputs.prefix }}-mac-arm64-a${{ github.run_attempt }}.zip
+          URL: ${{ steps.upload.outputs.artifact-url }}
+          ARTIFACT_DIGEST: ${{ steps.upload.outputs.artifact-digest }}
+        run: |
+          echo "### [$ZIP_FILE]($URL)" >> "$GITHUB_STEP_SUMMARY"
+          echo "Tag $GITHUB_REF_NAME · $GITHUB_SHA · $(wc -c < "$ZIP_FILE") bytes" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          digest=$(openssl dgst -sha256 -r "$ZIP_FILE" | cut -d' ' -f1)
+          test "$digest" = "${ARTIFACT_DIGEST#sha256:}"
+          echo "SHA256: $digest" >> "$GITHUB_STEP_SUMMARY"
